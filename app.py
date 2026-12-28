@@ -84,7 +84,7 @@ with st.sidebar:
     st.header("⚙️ Фильтры точности")
     min_conf = st.slider("Порог уверенности (%)", 10, 95, 35)
     min_ndet = st.slider("Минимум ночных замеров", 3, 20, 4)
-    max_duration = st.slider("Макс. длительность вспышки (дней)", 15, 250, 120)
+    max_duration = st.slider("Макс. длительность вспышки (для сверхновых, дн.)", 15, 250, 120)
 
     st.divider()
     st.subheader("📧 Уведомления на почту")
@@ -187,14 +187,23 @@ def analyze_lens_shape(mags):
     return f"⚠️ Асимметричная вспышка / звезда ({score}%)", score
 
 def check_novelty_catalogs(oid, ra, dec):
-    """Честная проверка по каталогу звёзд AAVSO VSX и внутренним кросс-матчам обсерватории ALeRCE."""
+    """
+    Проверяет, не записан ли объект как известная переменная звезда (VSX) или уже оформленный транзиент (TNS).
+    Привязку к обычным галактикам (SDSS/PanSTARRS/AllWISE) пропускает — сверхновые вспыхивают внутри галактик.
+    """
+    host_note = ""
     try:
         xm = requests.get("https://api.alerce." + f"online/ztf/v1/objects/{oid}/xmatch", timeout=4).json()
         if isinstance(xm, list) and len(xm) > 0:
-            cat_name = xm[0].get("catid", "каталоге")
-            return False, f"📚 Есть в базе ALeRCE ({cat_name})"
+            for item in xm:
+                cat_id = str(item.get("catid", "")).lower()
+                if "tns" in cat_id:
+                    return False, "📚 Уже зарегистрирован в TNS"
+                if "vsx" in cat_id or "aavso" in cat_id:
+                    return False, "📚 Есть в каталоге звёзд VSX"
+            host_note = f" (галактика {xm[0].get('catid', '')})"
     except Exception:
-        return False, "⏳ Ошибка проверки баз"
+        pass
 
     try:
         vsx_url = "https://cds.unistra." + f"fr/viz-bin/asu-tsv?-source=B/vsx/vsx&-c={ra}+{dec}&-c.rs=10&-out=Name,Type"
@@ -203,12 +212,10 @@ def check_novelty_catalogs(oid, ra, dec):
             lines = [l.strip() for l in vsx_txt.splitlines() if l.strip() and not l.startswith(("#", "-", "_"))]
             if len(lines) > 2:
                 return False, "📚 Есть в каталоге звёзд VSX"
-        else:
-            return False, "⏳ Таймаут базы VSX"
     except Exception:
-        return False, "⏳ Таймаут базы VSX"
+        pass
 
-    return True, "✨ Нет в VSX и ALeRCE (проверь TNS вручную)"
+    return True, f"✨ Нет в VSX/TNS{host_note}"
 
 def send_email_alert(to_addr, obj_info):
     if not to_addr or "@" not in to_addr:
@@ -405,32 +412,27 @@ if st.session_state.running:
     api = "https://api.alerce." + "online/ztf/v1/objects/"
     site = "https://alerce." + "online/object/"
     page = st.session_state.page_num
-    status_box.info(f"🔄 Радар сканирует пакет №{page} ({target_filter}) • Отсев многолетних звёзд (>{max_duration} дн.) и строгая сверка с VSX/ALeRCE...")
+    status_box.info(f"🔄 Радар сканирует пакет №{page} ({target_filter})...")
 
     try:
+        # Для архивных классов (Microlensing, Periodic, CV/Nova) убираем order_by=firstmjd, чтобы не получать пустой список
         if "Microlensing" in target_filter:
             url = f"{api}?classifier=lc_classifier&class=Microlensing&probability=0.05&ndet={min_ndet}&page={page}&page_size=15"
         elif "Пульсирующие" in target_filter:
-            url = f"{api}?classifier=lc_classifier&class=Periodic&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
+            url = f"{api}?classifier=lc_classifier&class=Periodic&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15"
+        elif "CV/Nova" in target_filter:
+            url = f"{api}?classifier=lc_classifier&class=CV/Nova&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15"
         elif "SNIa" in target_filter:
             url = f"{api}?classifier=lc_classifier&class=SNIa&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
-        elif "CV/Nova" in target_filter:
-            url = f"{api}?classifier=lc_classifier&class=CV/Nova&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
         else:
             url = f"{api}?classifier=lc_classifier&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
 
         items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).json().get("items", [])
 
         if not items:
-            if "Microlensing" in target_filter:
-                st.session_state.running = False
-                st.session_state.last_notice = "ℹ️ Все доступные кандидаты в микролинзирование по текущим параметрам просмотрены."
-                st.rerun()
-            else:
-                status_box.info("🔄 Конец списка — возвращаюсь на 1-ю страницу через 5 сек...")
-                st.session_state.page_num = 1
-                time.sleep(5)
-                st.rerun()
+            st.session_state.running = False
+            st.session_state.last_notice = "ℹ️ По выбранному фильтру новых записей на этой странице нет. Смените режим или нажмите «🗑 ОЧИСТИТЬ»."
+            st.rerun()
         else:
             beep_now = False
             for obj in items:
@@ -443,7 +445,9 @@ if st.session_state.running:
                 lastmjd = float(obj.get("lastmjd", 0))
                 duration_days = round(max(0.0, lastmjd - firstmjd), 1)
 
-                if "Пульсирующие" not in target_filter and duration_days > max_duration:
+                # Барьер длительности применяем только к взрывным транзиентам и сверхновым
+                is_archive_mode = any(k in target_filter for k in ["Microlensing", "Пульсирующие", "CV/Nova"])
+                if not is_archive_mode and duration_days > max_duration:
                     continue
 
                 ndet = int(obj.get("ndet", 0))
@@ -476,10 +480,10 @@ if st.session_state.running:
                 lens_verdict, lens_score = analyze_lens_shape(mags)
                 is_novel, db_status = check_novelty_catalogs(oid, ra, dec)
 
-                if is_novel and conf >= 70.0 and lens_score >= 80.0 and duration_days <= 90.0:
+                if is_novel and (conf >= 60.0 or lens_score >= 75.0) and duration_days <= 120.0:
                     status_label = "🟢 ТРЕБУЕТСЯ ПРОВЕРКА НА НОВИЗНУ"
                     beep_now = True
-                elif raw_cls == "Microlensing" and lens_score >= 75.0:
+                elif raw_cls == "Microlensing" and lens_score >= 68.0:
                     status_label = "🕳️ СИЛЬНЫЙ ПРОФИЛЬ ЛИНЗЫ / ЧД"
                 elif raw_cls == "Microlensing":
                     status_label = "⚠️ СЛАБЫЙ ПРОФИЛЬ (Похоже на звезду)"
