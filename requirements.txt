@@ -5,4 +5,3 @@ astropy>=6.0
 healpy>=1.16
 scipy>=1.11
 h5py>=3.10
-gwosc>=0.7
