@@ -124,25 +124,3 @@ if st.session_state.running:
     except Exception as e:
         st.session_state.running = False
         status_box.error(f"Сбой связи: {e}")
-        if st.session_state.found_list:
-    df_export = pd.DataFrame(st.session_state.found_list)
-    csv_data = df_export.to_csv(index=False).encode("utf-8-sig")
-    st.download_button(
-        label="📥 Скачать все находки в таблицу (Excel / CSV)",
-        data=csv_data,
-        file_name="Timur_Gurov_signals.csv",
-        mime="text/csv"
-    )
-    if not st.session_state.running:
-        st.components.v1.html(
-            """<script>
-            try {
-                var ctx = new (window.AudioContext || window.webkitAudioContext)();
-                var osc = ctx.createOscillator();
-                osc.type = 'sine'; osc.frequency.setValueAtTime(880, ctx.currentTime);
-                osc.connect(ctx.destination); osc.start(); osc.stop(ctx.currentTime + 0.35);
-            } catch(e) {}
-            </script>""",
-            height=0
-        )
-        
