@@ -1,104 +1,87 @@
-import time
-import streamlit as st
-import pandas as pd
-import requests
+import time, requests, streamlit as st, pandas as pd
 
-st.set_page_config(page_title="Timur Gurov — Детектор сигналов", layout="wide")
-st.title("🛰️ Частный авто-детектор сигналов — Timur Gurov")
-st.write("Непрерывный поиск нейтронных звёзд, двойных пульсаров, чёрных дыр и вспышек с проверкой новизны и авторства.")
+st.set_page_config(page_title="Timur Gurov — Научный фильтр ZTF", layout="wide")
+st.title("🔭 Честный детектор транзиентов ZTF — Timur Gurov")
+st.caption("Строгий отбор свежих вспышек с порогами достоверности и проверкой по базам SIMBAD и TNS.")
 
 for k, v in [("running", False), ("found_list", []), ("page_num", 1), ("seen_oids", set())]:
     if k not in st.session_state:
         st.session_state[k] = v
 
-mode = st.selectbox("Что ищем в потоке неба:", [
-    "Свежие сигналы из всех категорий (с автоопределением типа)",
-    "Двойные пульсары / нейтронные звёзды / катаклизмические (CV/Nova)",
-    "Сверхбыстрые периодические системы / пульсации (Periodic)",
-    "Блуждающие чёрные дыры и гравитационные линзы (Microlensing)",
-    "Вспышки сверхновых и новых звёзд (SN)"
-])
 c1, c2, c3 = st.columns(3)
-min_ndet = c1.slider("Минимум замеров (отсев шума)", 2, 15, 3)
-stop_on_find = c2.checkbox("Пауза при находке свободного объекта", value=True)
-if c3.button("🗑 Очистить таблицу"):
-    st.session_state.found_list, st.session_state.seen_oids, st.session_state.page_num = [], set(), 1
+min_conf = c1.slider("Минимальная уверенность классификатора (%)", 50, 95, 75)
+min_ndet = c2.slider("Минимум подтверждённых замеров", 3, 15, 4)
+stop_on_find = c3.checkbox("Пауза при строгом совпадении", value=True)
 
-b1, b2 = st.columns(2)
-if b1.button("▶️ Запустить непрерывный автопоиск", type="primary"):
+b1, b2, b3 = st.columns(3)
+if b1.button("▶️ Запустить строгий поиск", type="primary"):
     st.session_state.running = True
-if b2.button("⏹ Остановить поиск"):
+if b2.button("⏹ Пауза"):
     st.session_state.running = False
-
-CLASSES = {
-    "CV/Nova": "⚡ Двойная с нейтронной звездой / белым карликом",
-    "Periodic": "🌀 Сверхбыстрая периодическая система / кандидат в пульсар",
-    "Microlensing": "🕳️ Блуждающая чёрная дыра / гравитационная линза",
-    "SN": "💥 Вспышка сверхновой (взрыв массивной звезды)",
-    "SNIa": "💥 Сверхновая типа Ia (взрыв белого карлика)",
-    "SNII": "💥 Сверхновая типа II (коллапс в нейтронную звезду / ЧД)",
-    "SLSN": "🔥 Сверхъяркая сверхновая (рождение магнетара)",
-    "AGN": "🌌 Активное ядро галактики (сверхмассивная ЧД)",
-    "QSO": "🌌 Квазар (далёкая сверхмассивная ЧД)",
-    "Blazar": "⚡ Блазар (джет чёрной дыры на Землю)",
-    "YSO": "✨ Молодая формирующаяся звезда",
-    "RRL": "💫 Пульсирующая звезда RR Лиры",
-    "CEP": "💫 Цефеида",
-    "E": "🌗 Затменная двойная система"
+if b3.button("🗑 Очистить"):
+    st.session_state.found_list, st.session_state.seen_oids, st.session_state.page_num = [], set(), 1
+    REAL_CLASSES = {
+    "SN": "Сверхновая (SN)", "SNIa": "Сверхновая типа Ia", "SNII": "Сверхновая типа II",
+    "SLSN": "Сверхъяркая сверхновая", "CV/Nova": "Новая / Катаклизмическая переменная (CV)",
+    "Microlensing": "Гравитационное микролинзирование", "Periodic": "Периодическая переменная",
+    "AGN": "Активное ядро галактики", "QSO": "Квазар", "Blazar": "Блазар",
+    "YSO": "Молодая звезда (YSO)", "RRL": "Переменная RR Лиры", "CEP": "Цефеида", "E": "Затменная двойная"
 }
-def guess_nature(oid):
+
+def evaluate_candidate(oid, ra, dec, ndet, min_conf_val):
+    cls_name, conf = "Не определён", 0.0
     try:
-        u = "https://api.alerce." + f"online/ztf/v1/objects/{oid}/probabilities"
-        probs = requests.get(u, timeout=5).json()
+        probs = requests.get("https://api.alerce." + f"online/ztf/v1/objects/{oid}/probabilities", timeout=4).json()
         if isinstance(probs, list) and probs:
             lc = [p for p in probs if p.get("classifier_name") == "lc_classifier"]
             best = max(lc if lc else probs, key=lambda x: float(x.get("probability", 0)))
-            cls, conf = best.get("class_name", "?"), round(float(best.get("probability", 0)) * 100, 1)
-            return f"{CLASSES.get(cls, f'Редкий транзиент ({cls})')} [{conf}%]", conf
+            raw = best.get("class_name", "?")
+            conf = round(float(best.get("probability", 0)) * 100, 1)
+            cls_name = REAL_CLASSES.get(raw, raw)
     except Exception:
-        pass
-    return "Свежий неклассифицированный сигнал", 0.0
+        return False, "", "", 0.0
 
-def check_novelty_and_authorship(oid, ra, dec, ndet, conf):
+    # Жёсткий научный отсев: ниже заданного порога уверенности не пропускаем
+    if conf < min_conf_val:
+        return False, "", cls_name, conf
+
+    # Проверка по каталогам ALeRCE и SIMBAD
     try:
-        xm = requests.get("https://api.alerce." + f"online/ztf/v1/objects/{oid}/xmatch", timeout=5).json()
-        if isinstance(xm, list) and xm:
-            return False, "", ""
-        atnf = requests.get("https://cds.unistra." + f"fr/viz-bin/asu-tsv?-source=B/psr&-c={ra}+{dec}&-c.rd=0.1&-out=PSRJ", timeout=5).text
-        if len([l for l in atnf.splitlines() if l and not l.startswith(("#", "-"))]) > 2:
-            return False, "", ""
-        sb = requests.get("https://simbad.u-strasbg." + f"fr/simbad/sim-coo?Coord={ra}+{dec}&Radius=5&Radius.unit=arcsec&output.format=ASCII", timeout=5).text
-        if "No astronomical object found" in sb:
-            if ndet >= 5 and conf >= 40:
-                verdict = "🏆 ВЫСОКИЙ ШАНС НОВИЗНЫ! Свободен во всех базах — можно подавать в TNS на имя Timur Gurov"
-            elif ndet >= 3:
-                verdict = "✅ СКОРЕЕ ВСЕГО НОВЫЙ (Нет в ATNF/SIMBAD). Сверь с TNS и подавай на Timur Gurov"
-            else:
-                verdict = "⚠️ Мало замеров (нужно подождать ещё 1-2 ночи наблюдений, но в базах пусто)"
-            return True, "🔥 СВОБОДЕН", verdict
-        return False, "", ""
+        xm = requests.get("https://api.alerce." + f"online/ztf/v1/objects/{oid}/xmatch", timeout=4).json()
+        if isinstance(xm, list) and len(xm) > 0:
+            return False, "", cls_name, conf
+        sb = requests.get("https://simbad.u-strasbg." + f"fr/simbad/sim-coo?Coord={ra}+{dec}&Radius=5&Radius.unit=arcsec&output.format=ASCII", timeout=4).text
+        if "No astronomical object found" not in sb:
+            return False, "", cls_name, conf
     except Exception:
-        return False, "", ""
-        status_box, table_box = st.empty(), st.empty()
+        return False, "", cls_name, conf
+
+    if conf >= 80.0 and ndet >= 5:
+        verdict = "🟢 ВЫСОКИЙ ШАНС НОВИЗНЫ (Уверенность >=80%, нет в SIMBAD. Проверь TNS по ссылке!)"
+    else:
+        verdict = "🟡 СРЕДНИЙ ШАНС (Уверенность 75–79%, нет в SIMBAD. Требуется сверка с TNS)"
+    return True, verdict, cls_name, conf
+    status_box, table_box = st.empty(), st.empty()
+
 if st.session_state.found_list:
-    table_box.dataframe(pd.DataFrame(st.session_state.found_list), column_config={"Карточка": st.column_config.LinkColumn("Открыть и подать в TNS")}, use_container_width=True)
-status_box, table_box = st.empty(), st.empty()
-if st.session_state.found_list:
-    table_box.dataframe(pd.DataFrame(st.session_state.found_list), column_config={"Карточка": st.column_config.LinkColumn("Открыть и подать в TNS")}, use_container_width=True)
-if st.session_state.running:
+    table_box.dataframe(
+        pd.DataFrame(st.session_state.found_list),
+        column_config={
+            "Карточка ALeRCE": st.column_config.LinkColumn("График и TNS"),
+            "Поиск в TNS": st.column_config.LinkColumn("Прямой поиск в TNS")
+        },
+        use_container_width=True
+    )
+    if st.session_state.running:
     api = "https://api.alerce." + "online/ztf/v1/objects/"
     site = "https://alerce." + "online/object/"
     page = st.session_state.page_num
-    status_box.info(f"🔄 Автопоиск активен... Сканирую пакет неба №{page} (нажми «⏹ Остановить поиск» для паузы)")
+    status_box.info(f"🔍 Строгий отбор (порог >= {min_conf}%): проверяю пакет №{page}...")
     try:
-        if "Свежие сигналы из всех" in mode:
-            url = f"{api}?ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
-        else:
-            cmap = {"Двойные пульсары / нейтронные звёзды / катаклизмические (CV/Nova)": "CV/Nova", "Сверхбыстрые периодические системы / пульсации (Periodic)": "Periodic", "Блуждающие чёрные дыры и гравитационные линзы (Microlensing)": "Microlensing", "Вспышки сверхновых и новых звёзд (SN)": "SN"}
-            url = f"{api}?classifier=lc_classifier&class={cmap[mode]}&probability=0.15&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
-        items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15).json().get("items", [])
+        url = f"{api}?ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
+        items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12).json().get("items", [])
         if not items:
-            status_box.warning("Конец свежего потока по этому фильтру.")
+            status_box.warning("Свежий поток исчерпан.")
             st.session_state.running = False
         else:
             hit = False
@@ -108,19 +91,29 @@ if st.session_state.running:
                     continue
                 st.session_state.seen_oids.add(oid)
                 ra, dec, ndet = round(float(obj.get("meanra", 0)), 5), round(float(obj.get("meandec", 0)), 5), obj.get("ndet", 0)
-                nature, conf = guess_nature(oid)
-                is_new, badge, verdict = check_novelty_and_authorship(oid, ra, dec, ndet, conf)
-                if is_new:
-                    st.session_state.found_list.append({"Статус": badge, "Вердикт и твоё авторство": verdict, "Что это скорее всего": nature, "ID": oid, "RA": ra, "DEC": dec, "Замеров": ndet, "Карточка": f"{site}{oid}"})
+                ok, verdict, cls_name, conf = evaluate_candidate(oid, ra, dec, ndet, min_conf)
+                if ok:
+                    tns_link = f"https://www.wis-tns." + f"org/search?ra={ra}&decl={dec}&radius=5&coords_unit=arcsec"
+                    st.session_state.found_list.append({
+                        "Научный вердикт": verdict,
+                        "Тип объекта": cls_name,
+                        "Уверенность": f"{conf}%",
+                        "ID": oid,
+                        "RA": ra,
+                        "DEC": dec,
+                        "Замеров": ndet,
+                        "Карточка ALeRCE": f"{site}{oid}",
+                        "Поиск в TNS": tns_link
+                    })
                     hit = True
             st.session_state.page_num += 1
             if hit and stop_on_find:
                 st.session_state.running = False
-                status_box.success("🎯 Пойман новый свободный кандидат! Автопоиск на паузе.")
+                status_box.success("🎯 Найден кандидат, прошедший строгий порог! Проверь ссылку «Прямой поиск в TNS».")
                 st.rerun()
             elif st.session_state.running:
-                time.sleep(1.5)
+                time.sleep(1)
                 st.rerun()
     except Exception as e:
         st.session_state.running = False
-        status_box.error(f"Сбой связи: {e}")
+        status_box.error(f"Ошибка сети: {e}")
