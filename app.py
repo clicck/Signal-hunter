@@ -61,7 +61,7 @@ def evaluate_candidate(oid, ra, dec, ndet, min_conf_val):
     else:
         verdict = "🟡 СРЕДНИЙ ШАНС (Уверенность 75–79%, нет в SIMBAD. Требуется сверка с TNS)"
     return True, verdict, cls_name, conf
-    status_box, table_box = st.empty(), st.empty()
+status_box, table_box = st.empty(), st.empty()
 
 if st.session_state.found_list:
     table_box.dataframe(
