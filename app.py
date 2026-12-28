@@ -20,10 +20,9 @@ for k, v in [
     if k not in st.session_state:
         st.session_state[k] = v
 
-c1, c2, c3 = st.columns(3)
+c1, c2 = st.columns(2)
 min_conf = c1.slider("Минимальная уверенность (%)", 30, 95, 50)
 min_ndet = c2.slider("Минимум замеров (снимков)", 3, 15, 3)
-max_age_days = c3.slider("Макс. возраст вспышки (дней)", 2, 60, 14)
 
 email_to = st.text_input("📧 Почта для уведомлений о супер-кандидатах (оставь пустым, если не нужно):", value="")
 
@@ -62,7 +61,6 @@ def send_email_alert(to_addr, obj_info):
             f"ID: {obj_info['ID']}\n"
             f"Природа объекта: {obj_info['Что это']}\n"
             f"Уверенность: {obj_info['Уверенность']}\n"
-            f"Возраст вспышки: {obj_info['Возраст (дн.)']} дн.\n"
             f"Координаты: RA={obj_info['RA']}, DEC={obj_info['DEC']}\n"
             f"Карточка: {obj_info['ALeRCE']}\n"
             f"Проверка TNS: {obj_info['TNS']}\n"
@@ -89,7 +87,7 @@ super_box = st.container()
 def render_table():
     if st.session_state.found_list:
         df = pd.DataFrame(st.session_state.found_list)
-        display_cols = ["Статус", "Что это", "Уверенность", "Возраст (дн.)", "Кривая блеска", "ID", "RA", "DEC", "Замеров", "ALeRCE", "TNS"]
+        display_cols = ["Статус", "Что это", "Уверенность", "Кривая блеска", "ID", "RA", "DEC", "Замеров", "ALeRCE", "TNS"]
         df_view = df[display_cols]
         styled = df_view.style.apply(highlight_super, axis=1)
         table_box.dataframe(
@@ -158,11 +156,6 @@ if st.session_state.running:
                     continue
 
                 firstmjd = float(obj.get("firstmjd", 0))
-                lastmjd = float(obj.get("lastmjd", 0))
-                age_days = round(lastmjd - firstmjd, 1)
-                if age_days > max_age_days:
-                    continue
-
                 dets = []
                 try:
                     dets = requests.get(f"{api}{oid}/detections", timeout=5).json()
@@ -194,7 +187,7 @@ if st.session_state.running:
                 except Exception:
                     pass
 
-                if conf >= 75.0 and is_free and age_days <= 7.0:
+                if conf >= 75.0 and is_free and 4 <= ndet <= 18:
                     status_label = "🔥 СУПЕР КАНДИДАТ (Свободен!)"
                     beep_now = True
                 elif conf >= 70.0:
@@ -206,7 +199,6 @@ if st.session_state.running:
                     "Статус": status_label,
                     "Что это": cls_name,
                     "Уверенность": f"{conf}%",
-                    "Возраст (дн.)": age_days,
                     "Кривая блеска": mags,
                     "ID": oid,
                     "RA": ra,
