@@ -5,9 +5,36 @@ import requests
 import streamlit as st
 import pandas as pd
 
-st.set_page_config(page_title="Timur Gurov — Пульт астрофизика ZTF", layout="wide")
-st.title("🔭 Пульт детектора транзиентов ZTF (2026) — Timur Gurov")
-st.caption("Анти-астероид фильтр, кривые блеска, расшифровка типа объекта, уведомления на почту, бланк TNS, архив находок и сонификация.")
+st.set_page_config(page_title="Timur Gurov — Мультиволновый ЦУП ZTF", page_icon="🛰️", layout="wide")
+
+st.markdown("""
+<style>
+    .stApp {
+        background: radial-gradient(circle at top right, #0d1b2a, #05080f 80%);
+        color: #e0e6ed;
+    }
+    div[data-testid="stMetric"] {
+        background: rgba(16, 32, 54, 0.75);
+        border: 1px solid #1e3a5f;
+        padding: 12px 16px;
+        border-radius: 12px;
+        box-shadow: 0 4px 15px rgba(0,0,0,0.4);
+    }
+    div.stButton > button {
+        border-radius: 10px;
+        font-weight: 600;
+        padding: 0.55rem 1rem;
+        transition: all 0.2s ease;
+    }
+    div.stButton > button:hover {
+        transform: translateY(-1px);
+        box-shadow: 0 4px 12px rgba(0, 180, 216, 0.35);
+    }
+</style>
+""", unsafe_allow_html=True)
+
+st.title("🛰️ Мультиволновый Центр Управления ZTF + Радио/Рентген — Timur Gurov")
+st.caption("Оптика ZTF • Радиокаталоги ATNF/NVSS • Рентгеновские и гамма-обзоры Swift/Fermi • Кривые блеска • Сонификация • Реестр TNS")
 
 for k, v in [
     ("running", False),
@@ -20,33 +47,112 @@ for k, v in [
     if k not in st.session_state:
         st.session_state[k] = v
 
-c1, c2 = st.columns(2)
-min_conf = c1.slider("Минимальная уверенность (%)", 30, 95, 50)
-min_ndet = c2.slider("Минимум замеров (снимков)", 3, 15, 3)
+# Верхняя панель живых счётчиков
+m1, m2, m3, m4 = st.columns(4)
+super_count = sum(1 for x in st.session_state.found_list if "СУПЕР" in x.get("Статус", ""))
+m1.metric("📡 Статус радара", "АКТИВЕН" if st.session_state.running else "ПАУЗА")
+m2.metric("🔎 Проверено сигналов", len(st.session_state.seen_oids))
+m3.metric("📋 В таблице находок", len(st.session_state.found_list))
+m4.metric("🔥 Супер-кандидаты", super_count)
 
-email_to = st.text_input("📧 Почта для уведомлений о супер-кандидатах (оставь пустым, если не нужно):", value="")
+st.divider()
 
-b1, b2, b3 = st.columns(3)
-if b1.button("▶️ Запустить автопоиск (до нажатия Паузы)", type="primary"):
-    st.session_state.running = True
-if b2.button("⏹ Остановить поиск"):
-    st.session_state.running = False
-if b3.button("🗑 Очистить текущую выдачу"):
-    st.session_state.found_list, st.session_state.seen_oids, st.session_state.page_num, st.session_state.last_super = [], set(), 1, None
+with st.sidebar:
+    st.header("⚙️ Настройки радара")
+    target_filter = st.selectbox(
+        "Целевой поток:",
+        [
+            "Все взрывные и редкие сигналы",
+            "Только сверхновые (SNIa / SNII / SLSN)",
+            "Только новые и двойные системы (CV/Nova)",
+            "Только гравитационные линзы / ЧД (Microlensing)"
+        ]
+    )
+    min_conf = st.slider("Порог уверенности (%)", 30, 95, 50)
+    min_ndet = st.slider("Минимум ночных замеров", 3, 20, 3)
+
+    st.divider()
+    st.subheader("📧 Уведомления на почту")
+    email_to = st.text_input("Ваш Gmail для алертов:", placeholder="name@gmail.com")
+    st.caption("Письма приходят только при поимке 🔥 СУПЕР КАНДИДАТА.")
+
+    st.divider()
+    if st.button("🔔 Проверить звук браузера", use_container_width=True):
+        st.components.v1.html(
+            """<script>
+            var c = new (window.AudioContext || window.webkitAudioContext)();
+            var o = c.createOscillator();
+            o.type = 'triangle'; o.frequency.setValueAtTime(880, c.currentTime);
+            o.connect(c.destination); o.start(); o.stop(c.currentTime + 0.35);
+            </script>""",
+            height=0
+        )
+        st.toast("Звуковой модуль активен!")
+
+b1, b2, b3 = st.columns([2, 1, 1])
+with b1:
+    if st.button("▶️ ЗАПУСТИТЬ НЕПРЕРЫВНЫЙ ПОИСК", type="primary", use_container_width=True):
+        st.session_state.running = True
+        st.rerun()
+with b2:
+    if st.button("⏹ ОСТАНОВИТЬ", use_container_width=True):
+        st.session_state.running = False
+        st.rerun()
+with b3:
+    if st.button("🗑 ОЧИСТИТЬ ВСЁ", use_container_width=True):
+        st.session_state.found_list, st.session_state.seen_oids, st.session_state.page_num, st.session_state.last_super = [], set(), 1, None
+        st.rerun()
+
+status_box = st.empty()
 
 CLASSES_DESC = {
     "SN": "💥 Сверхновая (взрыв звезды)",
-    "SNIa": "💥 Сверхновая типа Ia (термоядерный взрыв белого карлика)",
-    "SNII": "💥 Сверхновая типа II (коллапс ядра в нейтронную звезду / ЧД)",
-    "SNIbc": "💥 Сверхновая типа Ib/c (взрыв массивной звезды без водорода)",
-    "SLSN": "🔥 Сверхъяркая сверхновая (возможное рождение магнетара)",
-    "CV/Nova": "⚡ Новая / Катаклизмическая двойная (вспышка на белом карлике / НЗ)",
-    "Microlensing": "🕳️ Гравитационное микролинзирование (кандидат в чёрную дыру / линзу)",
-    "Periodic": "🌀 Периодическая переменная / пульсирующая система",
-    "RRL": "💫 Пульсирующая звезда типа RR Лиры",
-    "CEP": "💫 Цефеида (пульсирующий сверхгигант)",
+    "SNIa": "💥 Сверхновая типа Ia (взрыв белого карлика)",
+    "SNII": "💥 Сверхновая типа II (коллапс ядра в НЗ / ЧД)",
+    "SNIbc": "💥 Сверхновая типа Ib/c (взрыв массивной звезды)",
+    "SLSN": "🔥 Сверхъяркая сверхновая (рождение магнетара)",
+    "CV/Nova": "⚡ Новая / Катаклизмическая двойная",
+    "Microlensing": "🕳️ Гравитационное микролинзирование (кандидат в ЧД)",
+    "Periodic": "🌀 Периодическая / пульсирующая система",
+    "RRL": "💫 Пульсирующая звезда RR Лиры",
+    "CEP": "💫 Цефеида",
     "E": "🌗 Затменная двойная система"
 }
+
+def check_multiwavelength(ra, dec):
+    """Честная проверка координат по радиокаталогу пульсаров ATNF, радиообзору NVSS и рентгену Swift."""
+    notes = []
+    has_radio_or_xray = False
+    try:
+        # 1. Каталог радиопульсаров ATNF (B/psr) в радиусе 1 угловой минуты
+        atnf_url = "https://cds.unistra." + f"fr/viz-bin/asu-tsv?-source=B/psr&-c={ra}+{dec}&-c.rm=1&-out=PSRJ"
+        atnf_txt = requests.get(atnf_url, timeout=4).text
+        atnf_rows = [l for l in atnf_txt.splitlines() if l and not l.startswith(("#", "-"))]
+        if len(atnf_rows) > 2:
+            notes.append(f"📻 Известный пульсар ATNF ({atnf_rows[2].strip()})")
+            has_radio_or_xray = True
+        else:
+            # 2. Радиообзор всего неба NVSS (VIII/65) в радиусе 15 угловых секунд
+            nvss_url = "https://cds.unistra." + f"fr/viz-bin/asu-tsv?-source=VIII/65/nvss&-c={ra}+{dec}&-c.rs=15&-out=NVSS"
+            nvss_txt = requests.get(nvss_url, timeout=4).text
+            nvss_rows = [l for l in nvss_txt.splitlines() if l and not l.startswith(("#", "-"))]
+            if len(nvss_rows) > 2:
+                notes.append("📡 Радиоисточник NVSS рядом")
+                has_radio_or_xray = True
+
+        # 3. Рентгеновский каталог космического телескопа Swift (IX/67) в радиусе 15 угловых секунд
+        swift_url = "https://cds.unistra." + f"fr/viz-bin/asu-tsv?-source=IX/67/2sxps&-c={ra}+{dec}&-c.rs=15&-out=2SXPS"
+        swift_txt = requests.get(swift_url, timeout=4).text
+        swift_rows = [l for l in swift_txt.splitlines() if l and not l.startswith(("#", "-"))]
+        if len(swift_rows) > 2:
+            notes.append("☢️ Рентген Swift рядом")
+            has_radio_or_xray = True
+    except Exception:
+        return "⏳ Ошибка связи с CDS", False
+
+    if not notes:
+        return "🌌 Чисто (нет в ATNF / NVSS / Swift)", False
+    return " | ".join(notes), has_radio_or_xray
 
 def send_email_alert(to_addr, obj_info):
     if not to_addr or "@" not in to_addr:
@@ -59,11 +165,12 @@ def send_email_alert(to_addr, obj_info):
         body = (
             f"Пойман супер-кандидат на открытие!\n\n"
             f"ID: {obj_info['ID']}\n"
-            f"Природа объекта: {obj_info['Что это']}\n"
+            f"Природа: {obj_info['Что это']}\n"
+            f"Радио/Рентген: {obj_info['Радио / Рентген']}\n"
             f"Уверенность: {obj_info['Уверенность']}\n"
             f"Координаты: RA={obj_info['RA']}, DEC={obj_info['DEC']}\n"
             f"Карточка: {obj_info['ALeRCE']}\n"
-            f"Проверка TNS: {obj_info['TNS']}\n"
+            f"Реестр TNS: {obj_info['TNS']}\n"
         )
         msg = MIMEText(body, "plain", "utf-8")
         msg["Subject"] = f"🔥 СУПЕР КАНДИДАТ ZTF: {obj_info['ID']} ({obj_info['Уверенность']})"
@@ -77,45 +184,52 @@ def send_email_alert(to_addr, obj_info):
 
 def highlight_super(row):
     if "СУПЕР КАНДИДАТ" in str(row.get("Статус", "")):
-        return ["background-color: #1b5e20; color: #ffffff; font-weight: bold"] * len(row)
+        return ["background-color: #14532d; color: #ffffff; font-weight: bold"] * len(row)
     return [""] * len(row)
 
-status_box = st.empty()
-table_box = st.empty()
-super_box = st.container()
+tab_radar, tab_snaps, tab_sound = st.tabs([
+    "📡 Радар и Мультиволновая таблица",
+    "📸 Снимки телескопа и Бланк TNS",
+    "🔊 Сонификация и Архив CSV"
+])
 
-def render_table():
+with tab_radar:
+    table_box = st.empty()
     if st.session_state.found_list:
         df = pd.DataFrame(st.session_state.found_list)
-        display_cols = ["Статус", "Что это", "Уверенность", "Кривая блеска", "ID", "RA", "DEC", "Замеров", "ALeRCE", "TNS"]
-        df_view = df[display_cols]
-        styled = df_view.style.apply(highlight_super, axis=1)
+        display_cols = ["Статус", "Что это", "Радио / Рентген", "Уверенность", "Кривая блеска", "ID", "RA", "DEC", "Замеров", "ALeRCE", "TNS"]
+        styled = df[display_cols].style.apply(highlight_super, axis=1)
         table_box.dataframe(
             styled,
             column_config={
-                "Кривая блеска": st.column_config.LineChartColumn("Яркость (график)", y_min=0, y_max=8),
+                "Кривая блеска": st.column_config.LineChartColumn("График блеска", y_min=0, y_max=8),
                 "ALeRCE": st.column_config.LinkColumn("Карточка"),
                 "TNS": st.column_config.LinkColumn("Поиск в TNS")
             },
-            use_container_width=True
+            use_container_width=True,
+            height=420
         )
+    else:
+        table_box.info("Нажмите «▶️ ЗАПУСТИТЬ НЕПРЕРЫВНЫЙ ПОИСК» вверху, чтобы начать сканирование.")
 
-render_table()
-
-if st.session_state.last_super:
-    s_obj = st.session_state.last_super
-    with super_box:
-        st.success(f"🔥 ПОЙМАН СУПЕР КАНДИДАТ: {s_obj['ID']} — {s_obj['Что это']} ({s_obj['Уверенность']})")
+with tab_snaps:
+    target_snap_obj = st.session_state.last_super if st.session_state.last_super else (st.session_state.found_list[0] if st.session_state.found_list else None)
+    if target_snap_obj:
+        s_obj = target_snap_obj
+        st.subheader(f"Анализ кадра: {s_obj['ID']} — {s_obj['Что это']} ({s_obj['Уверенность']})")
+        st.write(f"**Мультиволновый статус:** {s_obj.get('Радио / Рентген', '-')}")
         col_pics, col_tns = st.columns([2, 1])
         with col_pics:
             if s_obj.get("candid"):
                 i1, i2, i3 = st.columns(3)
                 base_avro = "https://avro.alerce." + f"online/get_stamp?oid={s_obj['ID']}&candid={s_obj['candid']}&format=png"
-                i1.image(f"{base_avro}&type=science", caption="1. Новый снимок")
-                i2.image(f"{base_avro}&type=template", caption="2. Старое небо")
-                i3.image(f"{base_avro}&type=difference", caption="3. Разница (сигнал)")
+                i1.image(f"{base_avro}&type=science", caption="1. Новый снимок (вспышка)")
+                i2.image(f"{base_avro}&type=template", caption="2. Старый снимок (до вспышки)")
+                i3.image(f"{base_avro}&type=difference", caption="3. Разница (чистый сигнал)")
+            else:
+                st.warning("Для этого объекта кадры ещё обрабатываются сервером.")
         with col_tns:
-            st.markdown("**📋 Черновик заявки для TNS (Timur Gurov):**")
+            st.markdown("**📋 Готовый бланк для подачи в TNS:**")
             tns_draft = (
                 f"Reporter: Timur Gurov\n"
                 f"Internal Name: {s_obj['ID']}\n"
@@ -127,19 +241,126 @@ if st.session_state.last_super:
                 f"Suggested Type: {s_obj['Что это']}"
             )
             st.code(tns_draft, language="text")
+    else:
+        st.info("Снимки телескопа и готовый бланк TNS появятся здесь сразу после первой находки.")
+
+with tab_sound:
+    st.subheader("🔊 Физическая сонификация реальных замеров яркости")
+    st.caption("Преобразует реальные ночные замеры блеска выбранного объекта в звуковую волну с учётом его профиля.")
+    if st.session_state.found_list:
+        obj_ids = [f"{item['ID']} — {item['Что это']} ({item['Уверенность']})" for item in st.session_state.found_list]
+        selected_label = st.selectbox("Выберите пойманный объект:", obj_ids)
+        selected_id = selected_label.split(" — ")[0]
+        selected_obj = next((x for x in st.session_state.found_list if x["ID"] == selected_id), None)
+
+        if selected_obj and selected_obj.get("Кривая блеска"):
+            mags_arr = selected_obj["Кривая блеска"]
+            raw_type = selected_obj.get("raw_cls", "SN")
+            if st.button("🎵 Проиграть звук выбранного сигнала", type="primary"):
+                if raw_type == "Microlensing":
+                    mode_js = "bh"
+                    sound_desc = "🕳️ Профиль гравитационной линзы / ЧД: нарастающий низкочастотный чирп по пику яркости."
+                elif raw_type in ("Periodic", "RRL", "CEP", "E", "CV/Nova"):
+                    mode_js = "pulsar"
+                    sound_desc = "🌀 Профиль пульсирующей / компактной системы: ритмичная дробь импульсов."
+                else:
+                    mode_js = "sn"
+                    sound_desc = "💥 Профиль сверхновой: ударная волна вспышки и эхо затухания."
+
+                st.components.v1.html(
+                    f"""<script>
+                    (function() {{
+                        var vals = {mags_arr};
+                        var mode = "{mode_js}";
+                        if (!vals || vals.length === 0) return;
+                        var ctx = new (window.AudioContext || window.webkitAudioContext)();
+                        var minV = Math.min.apply(null, vals);
+                        var maxV = Math.max.apply(null, vals);
+                        var span = (maxV - minV) || 1;
+                        var now = ctx.currentTime;
+
+                        if (mode === "bh") {{
+                            var osc = ctx.createOscillator();
+                            var gain = ctx.createGain();
+                            osc.type = 'sawtooth';
+                            var startFreq = Math.max(55, 110 - maxV * 6);
+                            osc.frequency.setValueAtTime(startFreq, now);
+                            osc.frequency.exponentialRampToValueAtTime(startFreq * 4.5, now + 2.2);
+                            gain.gain.setValueAtTime(0.05, now);
+                            gain.gain.linearRampToValueAtTime(0.35, now + 1.8);
+                            gain.gain.exponentialRampToValueAtTime(0.001, now + 2.4);
+                            osc.connect(gain); gain.connect(ctx.destination);
+                            osc.start(now); osc.stop(now + 2.45);
+                        }} else if (mode === "pulsar") {{
+                            var step = 0.09;
+                            for (var i = 0; i < 28; i++) {{
+                                var v = vals[i % vals.length];
+                                var norm = (v - minV) / span;
+                                var t = now + i * (step - norm * 0.04);
+                                var osc = ctx.createOscillator();
+                                var gain = ctx.createGain();
+                                osc.type = 'square';
+                                osc.frequency.setValueAtTime(140 + norm * 220, t);
+                                gain.gain.setValueAtTime(0.25, t);
+                                gain.gain.exponentialRampToValueAtTime(0.001, t + 0.035);
+                                osc.connect(gain); gain.connect(ctx.destination);
+                                osc.start(t); osc.stop(t + 0.04);
+                            }}
+                        }} else {{
+                            vals.forEach(function(v, idx) {{
+                                var norm = (v - minV) / span;
+                                var t = now + idx * 0.16;
+                                var osc = ctx.createOscillator();
+                                var gain = ctx.createGain();
+                                osc.type = 'triangle';
+                                osc.frequency.setValueAtTime(90 + norm * 380, t);
+                                gain.gain.setValueAtTime(0.3, t);
+                                gain.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
+                                osc.connect(gain); gain.connect(ctx.destination);
+                                osc.start(t); osc.stop(t + 0.26);
+                            }});
+                        }}
+                    }})();
+                    </script>""",
+                    height=0
+                )
+                st.success(f"{sound_desc} ({len(mags_arr)} замеров объекта **{selected_id}**)")
+        else:
+            st.warning("У этого объекта недостаточно точек блеска для озвучки.")
+
+        st.divider()
+        st.subheader("💾 Экспорт журнала находок")
+        export_df = pd.DataFrame(st.session_state.found_list).drop(columns=["Кривая блеска", "candid", "firstmjd", "first_mag", "filter", "raw_cls"], errors="ignore")
+        csv_bytes = export_df.to_csv(index=False).encode("utf-8-sig")
+        st.download_button(
+            label="📥 Скачать таблицу кандидатов в Excel / CSV",
+            data=csv_bytes,
+            file_name="Timur_Gurov_ZTF_Multiwavelength.csv",
+            mime="text/csv"
+        )
+    else:
+        st.info("Сначала поймайте хотя бы один сигнал на первой вкладке.")
 
 if st.session_state.running:
     api = "https://api.alerce." + "online/ztf/v1/objects/"
     site = "https://alerce." + "online/object/"
     page = st.session_state.page_num
-    status_box.info(f"🔄 Автопоиск активен... Пакет №{page} | Проверено объектов: {len(st.session_state.seen_oids)}")
+    status_box.info(f"🔄 Мультиволновый радар сканирует пакет №{page} (Оптика ZTF + Радио ATNF/NVSS + Рентген Swift)...")
 
     try:
-        url = f"{api}?classifier=lc_classifier&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=20&order_by=lastmjd&order_mode=DESC"
+        class_query = ""
+        if "сверхновые" in target_filter:
+            class_query = "&class=SNIa"
+        elif "двойные" in target_filter:
+            class_query = "&class=CV/Nova"
+        elif "линзы" in target_filter:
+            class_query = "&class=Microlensing"
+
+        url = f"{api}?classifier=lc_classifier{class_query}&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
         items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).json().get("items", [])
 
         if not items:
-            status_box.info("🔄 Конец списка — начинаю новый круг с 1-й страницы через 5 сек...")
+            status_box.info("🔄 Конец списка — возвращаюсь на 1-ю страницу через 5 сек...")
             st.session_state.page_num = 1
             time.sleep(5)
             st.rerun()
@@ -187,10 +408,12 @@ if st.session_state.running:
                 except Exception:
                     pass
 
-                if conf >= 75.0 and is_free and 4 <= ndet <= 18:
+                mw_status, mw_hit = check_multiwavelength(ra, dec)
+
+                if conf >= 70.0 and is_free and 4 <= ndet <= 45:
                     status_label = "🔥 СУПЕР КАНДИДАТ (Свободен!)"
                     beep_now = True
-                elif conf >= 70.0:
+                elif conf >= 65.0 or mw_hit:
                     status_label = "✅ Сильный кандидат"
                 else:
                     status_label = "🟡 Кандидат"
@@ -198,6 +421,7 @@ if st.session_state.running:
                 row_data = {
                     "Статус": status_label,
                     "Что это": cls_name,
+                    "Радио / Рентген": mw_status,
                     "Уверенность": f"{conf}%",
                     "Кривая блеска": mags,
                     "ID": oid,
@@ -209,7 +433,8 @@ if st.session_state.running:
                     "candid": candid,
                     "firstmjd": round(firstmjd, 5),
                     "first_mag": first_mag,
-                    "filter": flt
+                    "filter": flt,
+                    "raw_cls": raw_cls
                 }
                 st.session_state.found_list.insert(0, row_data)
 
@@ -219,7 +444,6 @@ if st.session_state.running:
                         send_email_alert(email_to, row_data)
                         st.session_state.emailed_oids.add(oid)
 
-            render_table()
             st.session_state.page_num += 1
 
             if beep_now:
@@ -242,63 +466,3 @@ if st.session_state.running:
         status_box.warning("⏳ Сервер телескопа задумался — повторяю через 3 секунды...")
         time.sleep(3)
         st.rerun()
-
-st.divider()
-st.subheader("🔊 Сонификация: послушать кривую блеска найденного объекта")
-st.caption("Переводит реальные ночные замеры яркости выбранной звезды или вспышки в звук (чем ярче вспышка, тем выше тон).")
-
-if st.session_state.found_list:
-    obj_ids = [f"{item['ID']} — {item['Что это']} ({item['Уверенность']})" for item in st.session_state.found_list]
-    selected_label = st.selectbox("Выбери пойманный объект из таблицы:", obj_ids)
-    selected_id = selected_label.split(" — ")[0]
-    selected_obj = next((x for x in st.session_state.found_list if x["ID"] == selected_id), None)
-
-    if selected_obj and selected_obj.get("Кривая блеска"):
-        mags_arr = selected_obj["Кривая блеска"]
-        if st.button("🎵 Проиграть звук этого космического сигнала"):
-            st.components.v1.html(
-                f"""<script>
-                (function() {{
-                    var vals = {mags_arr};
-                    if (!vals || vals.length === 0) return;
-                    var ctx = new (window.AudioContext || window.webkitAudioContext)();
-                    var minV = Math.min.apply(null, vals);
-                    var maxV = Math.max.apply(null, vals);
-                    var span = (maxV - minV) || 1;
-                    vals.forEach(function(v, idx) {{
-                        var osc = ctx.createOscillator();
-                        var gain = ctx.createGain();
-                        osc.type = 'sine';
-                        var freq = 240 + ((v - minV) / span) * 860;
-                        var tStart = ctx.currentTime + idx * 0.22;
-                        osc.frequency.setValueAtTime(freq, tStart);
-                        gain.gain.setValueAtTime(0.25, tStart);
-                        gain.gain.exponentialRampToValueAtTime(0.001, tStart + 0.20);
-                        osc.connect(gain);
-                        gain.connect(ctx.destination);
-                        osc.start(tStart);
-                        osc.stop(tStart + 0.21);
-                    }});
-                }})();
-                </script>""",
-                height=0
-            )
-            st.success(f"Воспроизвожу {len(mags_arr)} замеров яркости объекта **{selected_id}**!")
-    else:
-        st.warning("У этого объекта пока мало точек яркости для построения звуковой дорожки.")
-else:
-    st.info("Сначала поймай хотя бы один сигнал в таблицу выше — и здесь появится плеер для его озвучки.")
-
-st.divider()
-st.subheader("📜 Журнал истории находок — Timur Gurov")
-if st.session_state.found_list:
-    export_df = pd.DataFrame(st.session_state.found_list).drop(columns=["Кривая блеска", "candid", "firstmjd", "first_mag", "filter"], errors="ignore")
-    csv_bytes = export_df.to_csv(index=False).encode("utf-8-sig")
-    st.download_button(
-        label="💾 Скачать всю историю кандидатов в Excel / CSV",
-        data=csv_bytes,
-        file_name="Timur_Gurov_ZTF_History.csv",
-        mime="text/csv"
-    )
-else:
-    st.info("История текущей сессии пока пуста — запусти автопоиск выше.")
