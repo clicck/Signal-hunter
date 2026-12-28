@@ -62,58 +62,41 @@ def evaluate_candidate(oid, ra, dec, ndet, min_conf_val):
         verdict = "🟡 СРЕДНИЙ ШАНС (Уверенность 75–79%, нет в SIMBAD. Требуется сверка с TNS)"
     return True, verdict, cls_name, conf
 status_box, table_box = st.empty(), st.empty()
-
 if st.session_state.found_list:
-    table_box.dataframe(
-        pd.DataFrame(st.session_state.found_list),
-        column_config={
-            "Карточка ALeRCE": st.column_config.LinkColumn("График и TNS"),
-            "Поиск в TNS": st.column_config.LinkColumn("Прямой поиск в TNS")
-        },
-        use_container_width=True
-    )
-    if st.session_state.running:
-        api = "https://api.alerce." + "online/ztf/v1/objects/"
-        site = "https://alerce." + "online/object/"
-        page = st.session_state.page_num
-        status_box.info(f"🔍 Строгий отбор (порог >= {min_conf}%): проверяю пакет №{page}...")
-        try:
-            url = f"{api}?ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
-            items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12).json().get("items", [])
-            if not items:
-                status_box.warning("Свежий поток исчерпан.")
-                st.session_state.running = False
-            else:
-                hit = False
-                for obj in items:
-                    oid = obj.get("oid", "")
-                    if oid in st.session_state.seen_oids:
-                        continue
-                    st.session_state.seen_oids.add(oid)
-                    ra, dec, ndet = round(float(obj.get("meanra", 0)), 5), round(float(obj.get("meandec", 0)), 5), obj.get("ndet", 0)
-                    ok, verdict, cls_name, conf = evaluate_candidate(oid, ra, dec, ndet, min_conf)
-                    if ok:
-                        tns_link = f"https://www.wis-tns." + f"org/search?ra={ra}&decl={dec}&radius=5&coords_unit=arcsec"
-                        st.session_state.found_list.append({
-                            "Научный вердикт": verdict,
-                            "Тип объекта": cls_name,
-                            "Уверенность": f"{conf}%",
-                            "ID": oid,
-                            "RA": ra,
-                            "DEC": dec,
-                            "Замеров": ndet,
-                            "Карточка ALeRCE": f"{site}{oid}",
-                            "Поиск в TNS": tns_link
-                        })
-                        hit = True
-                st.session_state.page_num += 1
-                if hit and stop_on_find:
-                    st.session_state.running = False
-                    status_box.success("🎯 Найден кандидат, прошедший строгий порог! Проверь ссылку «Прямой поиск в TNS».")
-                    st.rerun()
-                elif st.session_state.running:
-                    time.sleep(1)
-                    st.rerun()
-        except Exception as e:
+    table_box.dataframe(pd.DataFrame(st.session_state.found_list), use_container_width=True)
+
+if st.session_state.running:
+    api = "https://api.alerce." + "online/ztf/v1/objects/"
+    site = "https://alerce." + "online/object/"
+    page = st.session_state.page_num
+    status_box.info(f"🔍 Строгий отбор (порог >= {min_conf}%): проверяю пакет №{page}...")
+    try:
+        url = f"{api}?ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
+        items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12).json().get("items", [])
+        if not items:
+            status_box.warning("Свежий поток исчерпан.")
             st.session_state.running = False
-            status_box.error(f"Ошибка сети: {e}")
+        else:
+            hit = False
+            for obj in items:
+                oid = obj.get("oid", "")
+                if oid in st.session_state.seen_oids:
+                    continue
+                st.session_state.seen_oids.add(oid)
+                ra, dec, ndet = round(float(obj.get("meanra", 0)), 5), round(float(obj.get("meandec", 0)), 5), obj.get("ndet", 0)
+                ok, verdict, cls_name, conf = evaluate_candidate(oid, ra, dec, ndet, min_conf)
+                if ok:
+                    tns = "https://www.wis-tns." + f"org/search?ra={ra}&decl={dec}&radius=5&coords_unit=arcsec"
+                    st.session_state.found_list.append({"Вердикт": verdict, "Тип": cls_name, "Уверенность": f"{conf}%", "ID": oid, "RA": ra, "DEC": dec, "Замеров": ndet, "ALeRCE": f"{site}{oid}", "TNS": tns})
+                    hit = True
+            st.session_state.page_num += 1
+            if hit and stop_on_find:
+                st.session_state.running = False
+                status_box.success("🎯 Найден кандидат! Проверь ссылку в колонке TNS.")
+                st.rerun()
+            elif st.session_state.running:
+                time.sleep(1)
+                st.rerun()
+    except Exception as e:
+        st.session_state.running = False
+        status_box.error(f"Ошибка сети: {e}")
