@@ -101,3 +101,30 @@ if st.session_state.running:
         status_box.warning("⏳ Сервер телескопа задумался — повторяю через 3 сек...")
         time.sleep(3)
         st.rerun()
+if st.session_state.found_list and not st.session_state.running:
+    st.components.v1.html(
+        """<script>
+        try {
+            var c = new (window.AudioContext || window.webkitAudioContext)();
+            var o = c.createOscillator();
+            o.type = 'triangle'; o.frequency.setValueAtTime(920, c.currentTime);
+            o.connect(c.destination); o.start(); o.stop(c.currentTime + 0.5);
+        } catch(e) {}
+        </script>""",
+        height=0
+    )
+    st.subheader("📸 Реальные снимки пойманного сигнала с телескопа ZTF:")
+    last_obj = st.session_state.found_list[-1]
+    oid = last_obj["ID"]
+    try:
+        dets = requests.get("https://api.alerce." + f"online/ztf/v1/objects/{oid}/detections", timeout=6).json()
+        if isinstance(dets, list) and dets:
+            candid = dets[-1].get("candid")
+            st.write(f"Объект **{oid}** ({last_obj['Тип']}, уверенность {last_obj['Уверенность']}):")
+            c_img1, c_img2, c_img3 = st.columns(3)
+            base_avro = "https://avro.alerce." + f"online/get_stamp?oid={oid}&candid={candid}&format=png"
+            c_img1.image(f"{base_avro}&type=science", caption="1. Новый снимок (вспышка)")
+            c_img2.image(f"{base_avro}&type=template", caption="2. Старый снимок (до вспышки)")
+            c_img3.image(f"{base_avro}&type=difference", caption="3. Разница (чистый сигнал)")
+    except Exception:
+        st.info("Снимки этого кадра ещё загружаются — открой карточку ALeRCE по ссылке в таблице.")
