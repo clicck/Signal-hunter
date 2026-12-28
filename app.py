@@ -73,7 +73,6 @@ if st.session_state.found_list:
         use_container_width=True
     )
     if st.session_state.running:
-    if st.session_state.running:
     api = "https://api.alerce." + "online/ztf/v1/objects/"
     site = "https://alerce." + "online/object/"
     page = st.session_state.page_num
