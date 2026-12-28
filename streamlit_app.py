@@ -1,6 +1,6 @@
 """
-Signal Hunter v1.3 — реальный поиск без поддельных чисел.
-GraceDB -> список файлов -> skymap (с учётом ,0/,1) -> пик RA/Dec -> SIMBAD -> масса если есть.
+Signal Hunter v1.5 — реальные данные GraceDB + skymap + SIMBAD + GWTC + эталонный звук похожего объекта.
+Без нейросети. Без выдуманных координат/масс/звуков.
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ import io
 import json
 import math
 import re
+import wave
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from typing import Any, Optional
@@ -20,9 +21,13 @@ try:
     import numpy as np
     from astropy.io import fits
     import healpy as hp
+    from scipy.signal import butter, sosfiltfilt
+    import h5py
     SKYMAP_OK = True
+    AUDIO_LIBS_OK = True
 except Exception:
     SKYMAP_OK = False
+    AUDIO_LIBS_OK = False
     np = None
     fits = None
     hp = None
@@ -35,14 +40,19 @@ RSUN_KM = 695_700.0
 GRACEDB_BASE = "https://gracedb.ligo.org"
 GRACEDB_SUPEREVENTS = f"{GRACEDB_BASE}/api/superevents/"
 SIMBAD_TAP = "https://simbad.cds.unistra.fr/simbad/sim-tap/sync"
+GWTC_JSON = "https://gwosc.org/eventapi/json/GWTC/"
 
 HEADERS = {
-    "User-Agent": "SignalHunter/1.3",
+    "User-Agent": "SignalHunter/1.5",
     "Accept": "application/json",
 }
 
 st.set_page_config(page_title="Signal Hunter", page_icon="🔭", layout="wide")
 
+
+# ============================================================================
+# МОДЕЛИ
+# ============================================================================
 
 @dataclass
 class MassInfo:
@@ -84,7 +94,6 @@ class SkymapInfo:
     distance_mpc: Optional[float] = None
     source: str = "не найден"
     skymap_url: Optional[str] = None
-    files_seen: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -98,6 +107,16 @@ class CrossmatchInfo:
     nearest_name: Optional[str] = None
     nearest_sep_arcsec: Optional[float] = None
     note: str = ""
+
+
+@dataclass
+class ReferenceAudio:
+    available: bool = False
+    wav_bytes: Optional[bytes] = None
+    ref_name: str = ""
+    ref_class: str = ""
+    source: str = ""
+    warning: str = ""
 
 
 @dataclass
@@ -119,9 +138,14 @@ class Candidate:
     disqualified: bool = False
     verdict: str = "🟡 Требует проверки"
     is_fallback: bool = False
-    is_demo_formula: bool = False
+    in_gwtc: bool = False
+    grace_url: str = ""
     debug_files: list[str] = field(default_factory=list)
 
+
+# ============================================================================
+# УТИЛИТЫ
+# ============================================================================
 
 def absolute_url(url: Optional[str]) -> Optional[str]:
     if not url:
@@ -146,9 +170,7 @@ def parse_ts(s: Any) -> float:
     except Exception:
         pass
     try:
-        return datetime.strptime(str(s)[:19], "%Y-%m-%d %H:%M:%S").replace(
-            tzinfo=timezone.utc
-        ).timestamp()
+        return datetime.strptime(str(s)[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
     except Exception:
         return 0.0
 
@@ -230,14 +252,16 @@ def extract_mass_info(all_data: dict, labels: list[str]) -> MassInfo:
     info = MassInfo(chirp_msun=chirp, final_msun=final_m)
 
     if m1 is not None and m2 is not None:
-        info.m1_msun = m1
-        info.m2_msun = m2
+        info.m1_msun, info.m2_msun = m1, m2
         info.mass_msun = m1 + m2
         info.method = "mass_1_source + mass_2_source (реальные поля GraceDB)"
         info.note = f"m1 ≈ {m1:.2f} M☉, m2 ≈ {m2:.2f} M☉"
         if chirp is None:
             info.chirp_msun = (m1 * m2) ** 0.6 / (m1 + m2) ** 0.2
         info.class_label = classify_compact_object(info.mass_msun)
+        if info.mass_msun < 4.0:
+            info.physical_radius_km = 12.0
+            info.note += "; физический радиус НЗ ≈ 10–13 км"
         return info
 
     if chirp is not None:
@@ -251,25 +275,26 @@ def extract_mass_info(all_data: dict, labels: list[str]) -> MassInfo:
         else:
             info.mass_msun = None
             info.method = "chirp_mass_source без mass_ratio"
-            info.note = (
-                f"chirp mass = {chirp:.2f} M☉; индивидуальные массы без mass_ratio "
-                "не восстанавливаются точно (зависит от q)"
-            )
+            info.note = f"chirp mass = {chirp:.2f} M☉; индивидуальные массы без q не восстанавливаются"
         info.class_label = classify_compact_object(info.mass_msun)
         return info
 
     up = [l.upper() for l in labels]
     if any("BBH" in l for l in up):
-        info.class_label = "BBH (по метке)"
-        info.note = "точных масс нет в JSON события; класс BBH"
+        info.class_label = "чёрная дыра звёздной массы (BBH по метке)"
+        info.note = "точных масс нет в JSON события"
     elif any("BNS" in l for l in up):
-        info.class_label = "BNS (по метке)"
-        info.note = "точных масс нет в JSON события; класс BNS"
+        info.class_label = "нейтронная звезда / BNS (по метке)"
+        info.note = "точных масс нет в JSON события"
     elif any("NSBH" in l for l in up):
-        info.class_label = "NSBH (по метке)"
-        info.note = "точных масс нет в JSON события; класс NSBH"
+        info.class_label = "BH–NS (по метке)"
+        info.note = "точных масс нет в JSON события"
     return info
 
+
+# ============================================================================
+# SKYMAP
+# ============================================================================
 
 def _col_map(data) -> dict[str, str]:
     return {str(n).lower(): n for n in data.names}
@@ -406,6 +431,10 @@ def read_skymap_from_url(url: str) -> dict:
         return {"error": f"ошибка skymap: {exc}"}
 
 
+# ============================================================================
+# GRACEDB
+# ============================================================================
+
 def get_json(url: Optional[str], timeout: int = 20) -> dict:
     if not url:
         return {}
@@ -503,9 +532,8 @@ def list_event_files(event_url: Optional[str], superevent_url: Optional[str]) ->
     seen = set()
     uniq = []
     for f in all_files:
-        key = f["name"]
-        if key not in seen:
-            seen.add(key)
+        if f["name"] not in seen:
+            seen.add(f["name"])
             uniq.append(f)
     return uniq
 
@@ -519,30 +547,28 @@ def choose_skymap_url(files: list[dict], event_data: dict, se_data: dict) -> Opt
             if links.get(k):
                 return absolute_url(links[k])
 
-    def norm(name: str) -> str:
-        return name.lower().strip()
-
     candidates = []
     for f in files:
-        n = norm(f["name"])
-        # ВАЖНО: файлы GraceDB бывают с суффиксом ,0 / ,1
-        if "fits" in n and any(x in n for x in ("bayestar", "cwb", "lib", "skymap", "multiorder")):
-            candidates.append((n, f["url"], f["name"]))
+        n = f["name"].lower()
+        if ".fits" in n and any(x in n for x in ("bayestar", "cwb", "lib", "skymap", "multiorder")):
+            candidates.append((n, f["url"]))
 
     priority = ("bayestar.multiorder", "bayestar.fits", "cwb.fits", "lib.fits", "skymap.fits")
     for pref in priority:
-        for n, u, orig in candidates:
+        for n, u in candidates:
             if pref in n:
                 return u
     if candidates:
         return candidates[0][1]
-
-    # fallback: любой .fits в списке
     for f in files:
         if ".fits" in f["name"].lower():
             return f["url"]
     return None
 
+
+# ============================================================================
+# SIMBAD
+# ============================================================================
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def simbad_cone(ra: float, dec: float, radius_arcsec: float) -> list[dict]:
@@ -600,29 +626,160 @@ def crossmatch_simbad(ra: Optional[float], dec: Optional[float], radius_arcsec: 
     return info
 
 
+# ============================================================================
+# GWTC: проверка, известно ли событие
+# ============================================================================
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def gwtc_event_names() -> set[str]:
+    try:
+        r = requests.get(GWTC_JSON, headers=HEADERS, timeout=30)
+        if r.ok:
+            data = r.json()
+            events = data.get("events") or {}
+            names = set()
+            for k, v in events.items():
+                names.add(k.upper())
+                gn = (v.get("name") or "").upper()
+                if gn:
+                    names.add(gn)
+                for gid in (v.get("graceid"), v.get("superevent_id")):
+                    if gid:
+                        names.add(str(gid).upper())
+            return names
+    except Exception:
+        pass
+    return set()
+
+
+def is_in_gwtc(sid: str, pref_id: Optional[str]) -> bool:
+    names = gwtc_event_names()
+    if not names:
+        return False
+    for x in (sid, pref_id):
+        if x and str(x).upper() in names:
+            return True
+    return False
+
+
+# ============================================================================
+# ЭТАЛОННЫЙ ЗВУК ПОХОЖЕГО ПОДТВЕРЖДЁННОГО ОБЪЕКТА (GWOSC)
+# ============================================================================
+
+def pcm16_wav_bytes(samples: Any, rate: int) -> bytes:
+    s = np.clip(samples, -1.0, 1.0)
+    pcm = (s * 32767.0).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(pcm.tobytes())
+    return buf.getvalue()
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def reference_gw_audio(ref_event: str) -> Optional[bytes]:
+    """
+    Скачивает реальные strain-данные подтверждённого события GWOSC (H1),
+    фильтрует 30-350 Гц и возвращает WAV.
+    """
+    if not AUDIO_LIBS_OK:
+        return None
+    try:
+        from gwosc.locate import get_urls
+        urls = get_urls(ref_event, detector="H1", duration=4, sampling_rate=4096)
+        if not urls:
+            urls = get_urls(ref_event, detector="L1", duration=4, sampling_rate=4096)
+        if not urls:
+            return None
+        r = requests.get(urls[0], timeout=45, headers={"User-Agent": HEADERS["User-Agent"]})
+        r.raise_for_status()
+
+        with h5py.File(io.BytesIO(r.content), "r") as f:
+            strain = np.asarray(f["strain/Strain"], dtype=float)
+            fs = float(f["meta/GPS"]["sample_rate"][()]) if "meta" in f else 4096.0
+
+        fs = int(round(fs))
+        sos = butter(4, [30.0, 350.0], btype="bandpass", fs=fs, output="sos")
+        filtered = sosfiltfilt(sos, strain)
+        scale = float(np.percentile(np.abs(filtered), 99.5))
+        if scale <= 0:
+            scale = float(np.max(np.abs(filtered))) or 1.0
+        filtered = filtered / scale
+        return pcm16_wav_bytes(filtered, fs)
+    except Exception:
+        return None
+
+
+def get_reference_audio_for_candidate(cand: Candidate) -> ReferenceAudio:
+    """
+    Для нового кандидата собственного звука нет.
+    Возвращает эталонный звук реального похожего объекта с явной пометкой.
+    """
+    label = (cand.mass.class_label or "").lower()
+    if "bns" in label or "нейтрон" in label:
+        ref_name, ref_class = "GW170817", "подтверждённое слияние нейтронных звёзд (BNS)"
+    elif "imbh" in label or "промежуточн" in label:
+        ref_name, ref_class = "GW190521", "подтверждённое слияние с образованием IMBH"
+    else:
+        ref_name, ref_class = "GW150914", "подтверждённое слияние чёрных дыр звёздной массы (BBH)"
+
+    wav = reference_gw_audio(ref_name)
+    if not wav:
+        return ReferenceAudio(
+            available=False,
+            ref_name=ref_name,
+            ref_class=ref_class,
+            source="GWOSC",
+            warning=(
+                f"Эталонный звук {ref_name} сейчас недоступен (GWOSC/gwosc не ответил). "
+                "Никакой поддельный звук не показывается."
+            ),
+        )
+
+    return ReferenceAudio(
+        available=True,
+        wav_bytes=wav,
+        ref_name=ref_name,
+        ref_class=ref_class,
+        source="GWOSC (реальные strain-данные LIGO, полоса 30–350 Гц)",
+        warning=(
+            f"⚠️ Это НЕ звук кандидата {cand.source_id}. "
+            f"У нового кандидата ещё нет собственной опубликованной записи. "
+            f"Ниже — sonification реальных данных подтверждённого похожего объекта: "
+            f"{ref_name} ({ref_class}). Это эталон для сравнения."
+        ),
+    )
+
+
+# ============================================================================
+# КЛАССИФИКАЦИЯ / КАНДИДАТ
+# ============================================================================
+
 CHECKLIST_GW = [
     "Проверить FAR, joint_far и p_astro в GraceDB",
     "Проверить, что skymap FITS реально скачан и разобран",
     "Проверить объекты SIMBAD вокруг пика skymap",
     "Сверить с GWTC / GCN — не опубликовано ли ранее",
-    "Проверить, нет ли метки Terrestrial / Retraction",
+    "Проверить, нет ли метки Terrestrial / Retraction / MDC",
 ]
 
-CHECKLIST_PULSAR = [
-    "Пересчитать DM по поддиапазонам",
-    "Проверить RFI и известные передатчики",
-    "Проверить ATNF / SIMBAD на известный пульсар в луче",
-    "Проверить повторяемость (FRBCAT)",
-    "Проверить поляризацию и ширину импульса",
-]
-
-CHECKLIST_WANDERING = [
-    "Измерить offset от фотометрического центра галактики",
-    "Проверить компактность радиоисточника (VLBI)",
-    "Исключить фоновый AGN по красному смещению / спектру",
-    "Проверить X-ray (Chandra) и оптический контрагент",
-    "Оценить массу по M–σ или вириальному методу",
-]
+CLASS_EXPLAIN = {
+    "чёрная дыра звёздной массы": (
+        "Слияние чёрных дыр звёздной массы (BBH / BH-NS). "
+        "Сигнал — чирп: частота и амплитуда растут к моменту слияния. "
+        "r_g порядка десятков–сотен км."
+    ),
+    "нейтронная звезда": (
+        "Нейтронная звезда / слияние BNS. Массы ~1.2–2 M☉, "
+        "физический радиус ~10–13 км, r_g ~4 км."
+    ),
+    "промежуточной массы": (
+        "Чёрная дыра промежуточной массы (IMBH, 10²–10⁵ M☉). "
+        "r_g от сотен до миллионов км; часто ищут по смещению от ядра."
+    ),
+}
 
 
 def build_gw_candidate(ev_summary: dict, event_data: dict, files: list[dict]) -> Candidate:
@@ -644,7 +801,7 @@ def build_gw_candidate(ev_summary: dict, event_data: dict, files: list[dict]) ->
     p_astro = to_float(ev_summary.get("p_astro")) or to_float(event_data.get("p_astro")) or to_float(deep_find(all_data, ("p_astro",)))
 
     skymap_url = choose_skymap_url(files, event_data, ev_summary)
-    sky = SkymapInfo(skymap_url=skymap_url, files_seen=[f["name"] for f in files])
+    sky = SkymapInfo(skymap_url=skymap_url)
     if skymap_url:
         res = read_skymap_from_url(skymap_url)
         if "error" not in res and res.get("ra") is not None:
@@ -671,35 +828,41 @@ def build_gw_candidate(ev_summary: dict, event_data: dict, files: list[dict]) ->
         xm = CrossmatchInfo(performed=False, note=sky.source)
 
     mass = extract_mass_info(all_data, labels)
-
-    params = {
-        "far": far,
-        "joint_far": joint_far,
-        "p_astro": p_astro,
-        "preferred_event": ev_summary.get("preferred_event") or event_data.get("graceid"),
-        "area90_deg2": sky.area90_deg2,
-        "distance_mpc": sky.distance_mpc,
-        "skymap_url": sky.skymap_url,
-    }
+    pref_id = ev_summary.get("preferred_event") or event_data.get("graceid")
+    in_gwtc = is_in_gwtc(sid, pref_id)
 
     cand = Candidate(
         channel="gracedb_gw",
         source_id=sid,
         timestamp=ts,
-        parameters=params,
+        parameters={
+            "far": far,
+            "joint_far": joint_far,
+            "p_astro": p_astro,
+            "preferred_event": pref_id,
+            "area90_deg2": sky.area90_deg2,
+            "distance_mpc": sky.distance_mpc,
+            "skymap_url": sky.skymap_url,
+        },
         labels=labels,
         skymap=sky,
         crossmatch=xm,
         mass=mass,
         is_fallback=bool(ev_summary.get("_fallback")),
+        in_gwtc=in_gwtc,
+        grace_url=f"{GRACEDB_BASE}/superevents/{sid}/view/",
         checklist=CHECKLIST_GW,
         debug_files=[f["name"] for f in files],
     )
 
     up = [l.upper() for l in labels]
-    if any(("TERRESTRIAL" in l or "RETRACTION" in l or "TEST" in l) for l in up):
+    bad_markers = ("TERRESTRIAL", "RETRACTION", "TEST", "MDC", "MOCK", "INJECTION")
+    if any(any(m in l for m in bad_markers) for l in up):
         cand.disqualified = True
-        cand.reasons.append("метка Terrestrial / Retraction / Test")
+        cand.reasons.append("метка Terrestrial / Retraction / Test / MDC — не реальный новый сигнал")
+
+    if in_gwtc and not cand.disqualified:
+        cand.reasons.append("событие уже присутствует в каталоге GWTC — это известное событие")
 
     if not cand.disqualified:
         if far is not None and far < 1e-7:
@@ -731,10 +894,17 @@ def build_gw_candidate(ev_summary: dict, event_data: dict, files: list[dict]) ->
         else:
             cand.reasons.append(f"кросс-матч не выполнен: {xm.note}")
 
+        if in_gwtc:
+            cand.novelty_score = min(cand.novelty_score, 1)
+
     if cand.disqualified:
-        cand.hypothesis = "фоновое / отозванное событие"
+        cand.hypothesis = "фоновое / отозванное / тестовое событие"
         cand.confidence = "высокая"
-        cand.verdict = "🔴 Известный/фоновый/отозванный"
+        cand.verdict = "🔴 Не реальный новый сигнал"
+    elif in_gwtc:
+        cand.hypothesis = f"известное событие GWTC: {mass.class_label}"
+        cand.confidence = "высокая"
+        cand.verdict = "🔴 Известное событие (GWTC)"
     else:
         cand.hypothesis = f"GW-кандидат: {mass.class_label}"
         cand.confidence = "средняя" if cand.novelty_score >= 2 else "низкая"
@@ -744,12 +914,24 @@ def build_gw_candidate(ev_summary: dict, event_data: dict, files: list[dict]) ->
     return cand
 
 
+def explain_class(cand: Candidate) -> Optional[str]:
+    key = (cand.mass.class_label or "").lower()
+    for k, text in CLASS_EXPLAIN.items():
+        if k in key:
+            return text
+    return None
+
+
+# ============================================================================
+# UI
+# ============================================================================
+
 def render_card(cand: Candidate) -> None:
-    icon = "🔴" if cand.disqualified else ("🟢" if cand.novelty_score >= 4 else "🟡")
+    icon = "🔴" if (cand.disqualified or cand.in_gwtc) else ("🟢" if cand.novelty_score >= 4 else "🟡")
     fb = "  [архив вне окна]" if cand.is_fallback else ""
     title = f"{icon} {cand.source_id} · score={cand.novelty_score} · {cand.verdict}{fb}"
 
-    with st.expander(title, expanded=(cand.novelty_score >= 3)):
+    with st.expander(title, expanded=(cand.novelty_score >= 3 and not cand.disqualified)):
         c1, c2, c3 = st.columns(3)
 
         with c1:
@@ -763,6 +945,8 @@ def render_card(cand: Candidate) -> None:
             if cand.labels:
                 st.markdown(f"**Метки:** `{', '.join(cand.labels)}`")
             st.markdown(f"**Вердикт:** {cand.verdict}")
+            if cand.grace_url:
+                st.markdown(f"[Открыть событие в GraceDB]({cand.grace_url})")
 
         with c2:
             sk = cand.skymap
@@ -791,6 +975,8 @@ def render_card(cand: Candidate) -> None:
                         f"**r_g:** {m.rg_km:,.2f} км "
                         f"({m.rg_au:.7f} а.е., {m.rg_rsun:.5f} R☉)"
                     )
+                if m.physical_radius_km:
+                    st.caption(f"физический радиус НЗ ≈ {m.physical_radius_km:.1f} км")
                 if m.method:
                     st.caption(f"метод: {m.method}")
                 if m.note:
@@ -799,6 +985,10 @@ def render_card(cand: Candidate) -> None:
                 st.markdown(f"**Класс:** {m.class_label}")
                 if m.note:
                     st.caption(m.note)
+
+        expl = explain_class(cand)
+        if expl:
+            st.info(f"**Что это:** {expl}")
 
         st.markdown("**Причины скоринга:**")
         for r in cand.reasons:
@@ -821,6 +1011,22 @@ def render_card(cand: Candidate) -> None:
                         st.markdown(f"- `{h['main_id']}` · otype=`{h['otype']}` · sep={h['sep_arcsec']}")
         else:
             st.error(f"❌ Не выполнен: {xm.note}")
+
+        # --- РЕАЛЬНЫЙ ЭТАЛОННЫЙ ЗВУК ПОХОЖЕГО ОБЪЕКТА ---
+        if cand.channel == "gracedb_gw" and not cand.disqualified:
+            ref = get_reference_audio_for_candidate(cand)
+            st.markdown("**🔊 Звук (sonification) похожего подтверждённого объекта:**")
+            if ref.available and ref.wav_bytes:
+                st.audio(ref.wav_bytes, format="audio/wav")
+                st.warning(ref.warning)
+                st.caption(f"Эталон: {ref.ref_name} — {ref.ref_class}. Источник: {ref.source}.")
+                st.caption(
+                    "Как это сделано: скачаны реальные strain-данные GWOSC, "
+                    "применён полосовой фильтр 30–350 Гц, сигнал нормализован и переведён в WAV. "
+                    "Это акустическое представление эталона, а не звук кандидата."
+                )
+            else:
+                st.info(ref.warning)
 
         if cand.debug_files:
             with st.expander(f"Диагностика: файлы события ({len(cand.debug_files)})"):
@@ -851,22 +1057,29 @@ def render_card(cand: Candidate) -> None:
 
 
 def main() -> None:
-    st.title("🔭 Signal Hunter v1.3")
-    st.caption("Реальный GraceDB → skymap FITS (включая multiorder и ,0/,1) → SIMBAD. Без выдуманных чисел.")
+    st.title("🔭 Signal Hunter v1.5")
+    st.caption(
+        "Только реальные данные GraceDB → skymap FITS → SIMBAD → GWTC. "
+        "Звук — эталон подтверждённого похожего объекта, с явной подписью."
+    )
 
     if not SKYMAP_OK:
         st.error("healpy / astropy не установлены — skymap не будет читаться.")
+    if not AUDIO_LIBS_OK:
+        st.warning("scipy / h5py / gwosc не установлены — эталонный звук будет недоступен.")
 
     with st.sidebar:
         st.header("⚙️ Настройки")
         hours = st.slider("Окно, часов", 1, 720, 72)
         limit = st.slider("Макс. событий GraceDB", 5, 50, 10)
         allow_fallback = st.checkbox("Если пусто — показать последние в GraceDB", value=True)
-        show_dq = st.checkbox("Показать дисквалифицированные", value=False)
+        only_new = st.checkbox("Показывать только новых кандидатов (скрыть DQ и GWTC)", value=False)
         if st.button("🔄 Обновить GraceDB", type="primary"):
             st.cache_data.clear()
+
         st.divider()
         st.caption("⚠️ Кандидаты ≠ подтверждённые открытия.")
+        st.caption("Звук под объектом — всегда эталон похожего подтверждённого объекта, не звук кандидата.")
 
     since = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%S")
 
@@ -903,7 +1116,12 @@ def main() -> None:
         except Exception as exc:
             st.error(f"Ошибка обработки {ev.get('superevent_id')}: {exc}")
 
-    filtered = [c for c in candidates if show_dq or not c.disqualified]
+    filtered = []
+    for c in candidates:
+        if only_new and (c.disqualified or c.in_gwtc):
+            continue
+        filtered.append(c)
+
     filtered.sort(key=lambda c: (c.novelty_score, c.timestamp), reverse=True)
 
     if not filtered:
