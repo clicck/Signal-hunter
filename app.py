@@ -72,7 +72,7 @@ if st.session_state.running:
     status_box.info(f"🔍 Строгий отбор (порог >= {min_conf}%): проверяю пакет №{page}...")
     try:
         url = f"{api}?ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
-        items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12).json().get("items", [])
+        items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).json().get("items", [])
         if not items:
             status_box.warning("Свежий поток исчерпан.")
             st.session_state.running = False
@@ -97,6 +97,7 @@ if st.session_state.running:
             elif st.session_state.running:
                 time.sleep(1)
                 st.rerun()
-    except Exception as e:
-        st.session_state.running = False
-        status_box.error(f"Ошибка сети: {e}")
+    except Exception:
+        status_box.warning("⏳ Сервер телескопа задумался — повторяю через 3 сек...")
+        time.sleep(3)
+        st.rerun()
