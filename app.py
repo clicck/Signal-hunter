@@ -90,31 +90,4 @@ if st.session_state.running:
                 st.rerun()
     except Exception as e:
         st.session_state.running = False
-        status_box.error(f"Сбой связи с сервером: {e}")
-        if st.session_state.found_list and not st.session_state.running:
-    st.components.v1.html(
-        """<script>
-        try {
-            var c = new (window.AudioContext || window.webkitAudioContext)();
-            var o = c.createOscillator();
-            o.type = 'triangle'; o.frequency.setValueAtTime(920, c.currentTime);
-            o.connect(c.destination); o.start(); o.stop(c.currentTime + 0.5);
-        } catch(e) {}
-        </script>""",
-        height=0
-    )
-    st.subheader("📸 Реальные снимки пойманного сигнала с телескопа ZTF:")
-    last_obj = st.session_state.found_list[-1]
-    oid = last_obj["ID"]
-    try:
-        dets = requests.get("https://api.alerce." + f"online/ztf/v1/objects/{oid}/detections", timeout=8).json()
-        if isinstance(dets, list) and dets:
-            candid = dets[-1].get("candid")
-            st.write(f"Объект **{oid}** ({last_obj['Тип']}, уверенность {last_obj['Уверенность']}):")
-            c1_i, c2_i, c3_i = st.columns(3)
-            base_avro = "https://avro.alerce." + f"online/get_stamp?oid={oid}&candid={candid}&format=png"
-            c1_i.image(f"{base_avro}&type=science", caption="1. Новый снимок (вспышка)")
-            c2_i.image(f"{base_avro}&type=template", caption="2. Старый снимок (до вспышки)")
-            c3_i.image(f"{base_avro}&type=difference", caption="3. Разница (чистый сигнал)")
-    except Exception:
-        st.info("Снимки ещё загружаются — открой карточку ALeRCE по ссылке в таблице.")
+        status_box.error(f"Сбой связи с сервером: {e}")         
