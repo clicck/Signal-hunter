@@ -147,7 +147,7 @@ if st.session_state.running:
             beep_now = False
             for obj in items:
                 oid = obj.get("oid", "")
-                if not oid.startswith("ZTF26") or oid in st.session_state.seen_oids:
+                if oid in st.session_state.seen_oids:
                     continue
                 st.session_state.seen_oids.add(oid)
 
