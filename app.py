@@ -1,35 +1,83 @@
 import time
+import smtplib
+from email.mime.text import MIMEText
 import requests
 import streamlit as st
 import pandas as pd
 
-st.set_page_config(page_title="Timur Gurov — Авто-детектор ZTF 2026", layout="wide")
-st.title("🔭 Непрерывный детектор транзиентов ZTF (2026) — Timur Gurov")
-st.caption("Перебирает весь свежий поток 2026 года (ZTF26...) по кругу до нажатия кнопки остановки и подсвечивает зелёным супер-кандидатов.")
+st.set_page_config(page_title="Timur Gurov — Пульт астрофизика ZTF", layout="wide")
+st.title("🔭 Пульт детектора транзиентов ZTF (2026) — Timur Gurov")
+st.caption("Анти-астероид фильтр, кривые блеска, расшифровка типа объекта, уведомления на почту, бланк TNS и архив находок.")
 
-for k, v in [("running", False), ("found_list", []), ("page_num", 1), ("seen_oids", set()), ("last_super", None)]:
+for k, v in [
+    ("running", False),
+    ("found_list", []),
+    ("page_num", 1),
+    ("seen_oids", set()),
+    ("last_super", None),
+    ("emailed_oids", set())
+]:
     if k not in st.session_state:
         st.session_state[k] = v
 
-c1, c2 = st.columns(2)
-min_conf = c1.slider("Минимальная уверенность классификатора (%)", 30, 95, 50)
-min_ndet = c2.slider("Минимум подтверждённых замеров", 3, 15, 3)
+# Настройки фильтров
+c1, c2, c3 = st.columns(3)
+min_conf = c1.slider("Минимальная уверенность (%)", 30, 95, 50)
+min_ndet = c2.slider("Минимум замеров (снимков)", 3, 15, 3)
+max_age_days = c3.slider("Макс. возраст вспышки (дней)", 2, 60, 14)
+
+# Поле для почты
+email_to = st.text_input("📧 Почта для уведомлений о супер-кандидатах (оставь пустым, если не нужно):", value="")
 
 b1, b2, b3 = st.columns(3)
 if b1.button("▶️ Запустить автопоиск (до нажатия Паузы)", type="primary"):
     st.session_state.running = True
 if b2.button("⏹ Остановить поиск"):
     st.session_state.running = False
-if b3.button("🗑 Очистить список"):
+if b3.button("🗑 Очистить текущую выдачу"):
     st.session_state.found_list, st.session_state.seen_oids, st.session_state.page_num, st.session_state.last_super = [], set(), 1, None
 
-CLASSES = {
-    "SN": "Сверхновая (SN)", "SNIa": "Сверхновая типа Ia", "SNII": "Сверхновая типа II",
-    "SLSN": "Сверхъяркая сверхновая", "CV/Nova": "Новая / Катаклизмическая (CV)",
-    "Microlensing": "Гравитационное микролинзирование", "Periodic": "Периодическая переменная",
-    "AGN": "Активное ядро галактики", "QSO": "Квазар", "Blazar": "Блазар",
-    "YSO": "Молодая звезда", "RRL": "Переменная RR Лиры", "CEP": "Цефеида", "E": "Затменная двойная"
+CLASSES_DESC = {
+    "SN": "💥 Сверхновая (взрыв звезды)",
+    "SNIa": "💥 Сверхновая типа Ia (термоядерный взрыв белого карлика)",
+    "SNII": "💥 Сверхновая типа II (коллапс ядра в нейтронную звезду / ЧД)",
+    "SNIbc": "💥 Сверхновая типа Ib/c (взрыв массивной звезды без водорода)",
+    "SLSN": "🔥 Сверхъяркая сверхновая (возможное рождение магнетара)",
+    "CV/Nova": "⚡ Новая / Катаклизмическая двойная (вспышка на белом карлике / НЗ)",
+    "Microlensing": "🕳️ Гравитационное микролинзирование (кандидат в чёрную дыру / линзу)",
+    "Periodic": "🌀 Периодическая переменная / пульсирующая система",
+    "RRL": "💫 Пульсирующая звезда типа RR Лиры",
+    "CEP": "💫 Цефеида (пульсирующий сверхгигант)",
+    "E": "🌗 Затменная двойная система"
 }
+
+def send_email_alert(to_addr, obj_info):
+    if not to_addr or "@" not in to_addr:
+        return
+    try:
+        sender = st.secrets.get("EMAIL_USER", "")
+        pwd = st.secrets.get("EMAIL_PASS", "")
+        if not sender or not pwd:
+            return
+        body = (
+            f"Пойман супер-кандидат на открытие!\n\n"
+            f"ID: {obj_info['ID']}\n"
+            f"Природа объекта: {obj_info['Что это']}\n"
+            f"Уверенность: {obj_info['Уверенность']}\n"
+            f"Возраст вспышки: {obj_info['Возраст (дн.)']} дн.\n"
+            f"Координаты: RA={obj_info['RA']}, DEC={obj_info['DEC']}\n"
+            f"Карточка: {obj_info['ALeRCE']}\n"
+            f"Проверка TNS: {obj_info['TNS']}\n"
+        )
+        msg = MIMEText(body, "plain", "utf-8")
+        msg["Subject"] = f"🔥 СУПЕР КАНДИДАТ ZTF: {obj_info['ID']} ({obj_info['Уверенность']})"
+        msg["From"] = sender
+        msg["To"] = to_addr
+        with smtplib.SMTP_SSL("gmail.com", 465, timeout=8) as server:
+            server.login(sender, pwd)
+            server.send_message(msg)
+    except Exception:
+        pass
 
 def highlight_super(row):
     if "СУПЕР КАНДИДАТ" in str(row.get("Статус", "")):
@@ -47,42 +95,54 @@ def render_table():
         table_box.dataframe(
             styled,
             column_config={
-                "ALeRCE": st.column_config.LinkColumn("Карточка и график"),
-                "TNS": st.column_config.LinkColumn("Проверить в TNS")
+                "Кривая блеска": st.column_config.LineChartColumn("Яркость (график)", y_min=14, y_max=22),
+                "ALeRCE": st.column_config.LinkColumn("Карточка"),
+                "TNS": st.column_config.LinkColumn("Поиск в TNS")
             },
             use_container_width=True
         )
 
 render_table()
 
+# Блок супер-кандидата: 3 снимка с телескопа + готовый бланк TNS
 if st.session_state.last_super:
     s_obj = st.session_state.last_super
     with super_box:
-        st.success(f"🔥 ПОЙМАН СУПЕР КАНДИДАТ: {s_obj['ID']} ({s_obj['Тип']}, {s_obj['Уверенность']}) — проверь ссылку TNS!")
-        try:
-            dets = requests.get("https://api.alerce." + f"online/ztf/v1/objects/{s_obj['ID']}/detections", timeout=8).json()
-            if isinstance(dets, list) and dets:
-                candid = dets[-1].get("candid")
+        st.success(f"🔥 ПОЙМАН СУПЕР КАНДИДАТ: {s_obj['ID']} — {s_obj['Что это']} ({s_obj['Уверенность']})")
+        col_pics, col_tns = st.columns([2, 1])
+        with col_pics:
+            if s_obj.get("candid"):
                 i1, i2, i3 = st.columns(3)
-                base_avro = "https://avro.alerce." + f"online/get_stamp?oid={s_obj['ID']}&candid={candid}&format=png"
-                i1.image(f"{base_avro}&type=science", caption="1. Новый снимок (вспышка)")
-                i2.image(f"{base_avro}&type=template", caption="2. Старый снимок (до вспышки)")
-                i3.image(f"{base_avro}&type=difference", caption="3. Разница (чистый сигнал)")
-        except Exception:
-            pass
+                base_avro = "https://avro.alerce." + f"online/get_stamp?oid={s_obj['ID']}&candid={s_obj['candid']}&format=png"
+                i1.image(f"{base_avro}&type=science", caption="1. Новый снимок")
+                i2.image(f"{base_avro}&type=template", caption="2. Старое небо")
+                i3.image(f"{base_avro}&type=difference", caption="3. Разница (сигнал)")
+        with col_tns:
+            st.markdown("**📋 Черновик заявки для TNS (Timur Gurov):**")
+            tns_draft = (
+                f"Reporter: Timur Gurov\n"
+                f"Internal Name: {s_obj['ID']}\n"
+                f"RA (deg): {s_obj['RA']}\n"
+                f"DEC (deg): {s_obj['DEC']}\n"
+                f"Discovery Date (MJD): {s_obj.get('firstmjd', '-')}\n"
+                f"Discovery Mag: {s_obj.get('first_mag', '-')} (Filter: {s_obj.get('filter', '-')})\n"
+                f"Instrument: ZTF (Palomar 48-inch)\n"
+                f"Suggested Type: {s_obj['Что это']}"
+            )
+            st.code(tns_draft, language="text")
 
 if st.session_state.running:
     api = "https://api.alerce." + "online/ztf/v1/objects/"
     site = "https://alerce." + "online/object/"
     page = st.session_state.page_num
-    status_box.info(f"🔄 Непрерывный перебор неба... Пакет №{page} | Проверено объектов: {len(st.session_state.seen_oids)} (нажми «⏹ Остановить поиск» для паузы)")
+    status_box.info(f"🔄 Автопоиск активен... Пакет №{page} | Проверено объектов: {len(st.session_state.seen_oids)}")
 
     try:
-        url = f"{api}?classifier=lc_classifier&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=25&order_by=lastmjd&order_mode=DESC"
+        url = f"{api}?classifier=lc_classifier&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=20&order_by=lastmjd&order_mode=DESC"
         items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).json().get("items", [])
 
         if not items:
-            status_box.info("🔄 Дошли до конца списка — начинаю новый круг с 1-й страницы через 5 сек...")
+            status_box.info("🔄 Конец списка — начинаю новый круг с 1-й страницы через 5 сек...")
             st.session_state.page_num = 1
             time.sleep(5)
             st.rerun()
@@ -95,14 +155,40 @@ if st.session_state.running:
                 st.session_state.seen_oids.add(oid)
 
                 raw_cls = obj.get("class", "")
-                if raw_cls in ("AGN", "QSO", "Blazar", "Periodic", "RRL", "CEP", "E"):
+                if raw_cls in ("AGN", "QSO", "Blazar", "YSO"):
                     continue
+
+                firstmjd = float(obj.get("firstmjd", 0))
+                lastmjd = float(obj.get("lastmjd", 0))
+                age_days = round(lastmjd - firstmjd, 1)
+                if age_days > max_age_days:
+                    continue
+
+                # Запрос детекций: анти-астероид и кривая блеска
+                dets = []
+                try:
+                    dets = requests.get(f"{api}{oid}/detections", timeout=5).json()
+                except Exception:
+                    pass
+
+                mags, candid, first_mag, flt = [], None, "-", "-"
+                if isinstance(dets, list) and dets:
+                    ras = [float(d.get("ra", 0)) for d in dets if d.get("ra")]
+                    decs = [float(d.get("dec", 0)) for d in dets if d.get("dec")]
+                    # Фильтр анти-астероид: если сдвиг больше 2 угловых секунд — это движущийся объект
+                    if ras and decs and ((max(ras) - min(ras)) > 0.0006 or (max(decs) - min(decs)) > 0.0006):
+                        continue
+                    # Переворачиваем яркость для наглядности графика (чем выше пик, тем ярче вспышка)
+                    mags = [round(22.0 - float(d.get("magpsf", 20.0)), 2) for d in dets if d.get("magpsf")]
+                    candid = dets[-1].get("candid")
+                    first_mag = round(float(dets[0].get("magpsf", 0)), 2)
+                    flt = "g" if dets[0].get("fid") == 1 else "r"
 
                 ra = round(float(obj.get("meanra", 0)), 5)
                 dec = round(float(obj.get("meandec", 0)), 5)
                 ndet = int(obj.get("ndet", 0))
                 conf = round(float(obj.get("probability", 0)) * 100, 1)
-                cls_name = CLASSES.get(raw_cls, raw_cls)
+                cls_name = CLASSES_DESC.get(raw_cls, f"Редкий транзиент ({raw_cls})")
 
                 is_free = False
                 try:
@@ -112,8 +198,8 @@ if st.session_state.running:
                 except Exception:
                     pass
 
-                if conf >= 75.0 and is_free and 4 <= ndet <= 18:
-                    status_label = "🔥 СУПЕР КАНДИДАТ (Свободен в базах!)"
+                if conf >= 75.0 and is_free and age_days <= 7.0:
+                    status_label = "🔥 СУПЕР КАНДИДАТ (Свободен!)"
                     beep_now = True
                 elif conf >= 70.0:
                     status_label = "✅ Сильный кандидат"
@@ -122,18 +208,28 @@ if st.session_state.running:
 
                 row_data = {
                     "Статус": status_label,
-                    "Тип": cls_name,
+                    "Что это": cls_name,
                     "Уверенность": f"{conf}%",
+                    "Возраст (дн.)": age_days,
+                    "Кривая блеска": mags,
                     "ID": oid,
                     "RA": ra,
                     "DEC": dec,
                     "Замеров": ndet,
                     "ALeRCE": f"{site}{oid}",
-                    "TNS": "https://www.wis-tns." + f"org/search?ra={ra}&decl={dec}&radius=5&coords_unit=arcsec"
+                    "TNS": "https://www.wis-tns." + f"org/search?ra={ra}&decl={dec}&radius=5&coords_unit=arcsec",
+                    "candid": candid,
+                    "firstmjd": round(firstmjd, 5),
+                    "first_mag": first_mag,
+                    "filter": flt
                 }
                 st.session_state.found_list.insert(0, row_data)
+
                 if "СУПЕР КАНДИДАТ" in status_label:
                     st.session_state.last_super = row_data
+                    if oid not in st.session_state.emailed_oids:
+                        send_email_alert(email_to, row_data)
+                        st.session_state.emailed_oids.add(oid)
 
             render_table()
             st.session_state.page_num += 1
@@ -155,7 +251,21 @@ if st.session_state.running:
             st.rerun()
 
     except Exception:
-        status_box.warning("⏳ Сервер телескопа задумался — повторяю запрос через 3 секунды...")
+        status_box.warning("⏳ Сервер телескопа задумался — повторяю через 3 секунды...")
         time.sleep(3)
         st.rerun()
 
+# Раздел истории и скачивания архива
+st.divider()
+st.subheader("📜 Журнал истории находок — Timur Gurov")
+if st.session_state.found_list:
+    export_df = pd.DataFrame(st.session_state.found_list).drop(columns=["Кривая блеска", "candid", "firstmjd", "first_mag", "filter"], errors="ignore")
+    csv_bytes = export_df.to_csv(index=False).encode("utf-8-sig")
+    st.download_button(
+        label="💾 Скачать всю историю кандидатов в Excel / CSV",
+        data=csv_bytes,
+        file_name="Timur_Gurov_ZTF_History.csv",
+        mime="text/csv"
+    )
+else:
+    st.info("История текущей сессии пока пуста — запусти автопоиск выше.")
