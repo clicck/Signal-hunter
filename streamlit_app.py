@@ -1,11 +1,11 @@
 """
-Signal Hunter — Streamlit app (исправленная версия).
+Signal Hunter — Streamlit app (v0.5, исправленный GraceDB + fallback).
 Ловит GW-алерты GraceDB, сверяет с SIMBAD, считает массу в M☉ и r_g, выдаёт карточку.
 """
 
 from __future__ import annotations
 
-import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from typing import Any, Optional
@@ -40,6 +40,7 @@ class Signal:
     error_deg: Optional[float] = None
     parameters: dict[str, Any] = field(default_factory=dict)
     source_id: Optional[str] = None
+    is_fallback: bool = False
 
 
 @dataclass
@@ -63,6 +64,47 @@ class Candidate:
 
 
 # ============================================================================
+# УТИЛИТЫ
+# ============================================================================
+
+def parse_iso_ts(s: Any) -> float:
+    """Парсит дату GraceDB: '2026-12-28 23:00:00 UTC', ISO с Z, unix."""
+    if s is None:
+        return 0.0
+    if isinstance(s, (int, float)):
+        return float(s)
+    text = str(s).strip()
+    text = text.replace(" UTC", "+00:00").replace("Z", "+00:00")
+    if "T" not in text and " " in text:
+        text = text.replace(" ", "T", 1)
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except Exception:
+        pass
+    try:
+        return datetime.strptime(str(s)[:19], "%Y-%m-%d %H:%M:%S").replace(
+            tzinfo=timezone.utc
+        ).timestamp()
+    except Exception:
+        return 0.0
+
+
+def to_float(x: Any) -> Optional[float]:
+    """Достаёт первое число из '30.2 +2.5/-1.9' или dict {'best': ...}."""
+    if x is None:
+        return None
+    if isinstance(x, (int, float)):
+        return float(x)
+    if isinstance(x, dict):
+        for k in ("best", "value", "median", "mean"):
+            if k in x:
+                return to_float(x[k])
+        return None
+    m = re.search(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", str(x))
+    return float(m.group()) if m else None
+
+
+# ============================================================================
 # ФИЗИКА: МАССА И РАЗМЕР (в M☉)
 # ============================================================================
 
@@ -83,43 +125,32 @@ def masses_from_chirp(chirp: float, q: float) -> tuple[float, float]:
 
 
 def mass_from_gw(params: dict) -> tuple[Optional[float], str, str]:
-    """
-    Возвращает (mass_msun, note, components_str).
-    """
-    m1 = params.get("mass_1_source") or params.get("mass_1")
-    m2 = params.get("mass_2_source") or params.get("mass_2")
-    chirp = params.get("chirp_mass") or params.get("chirp_mass_source")
-    q = params.get("q")
-    z = float(params.get("redshift") or 0.0)
+    """Возвращает (mass_msun, note, components_str)."""
+    m1 = to_float(params.get("mass_1_source") or params.get("mass_1"))
+    m2 = to_float(params.get("mass_2_source") or params.get("mass_2"))
+    chirp = to_float(params.get("chirp_mass") or params.get("chirp_mass_source"))
+    q = to_float(params.get("q"))
+    z = to_float(params.get("redshift")) or 0.0
 
     if m1 is not None and m2 is not None:
-        try:
-            m1f, m2f = float(m1), float(m2)
-            m_tot = m1f + m2f
-            # если это уже source frame, z не делим повторно; иначе делим
-            frame_note = "источник-фрейм (GraceDB)"
-            return m_tot, frame_note, f"m1 ≈ {m1f:.1f} M☉, m2 ≈ {m2f:.1f} M☉"
-        except Exception:
-            pass
+        m_tot = m1 + m2
+        return m_tot, "источник-фрейм (GraceDB)", f"m1 ≈ {m1:.1f} M☉, m2 ≈ {m2:.1f} M☉"
 
     if chirp is None:
         return None, "", ""
 
-    try:
-        chirp_f = float(chirp)
-        if q is not None:
-            m1f, m2f = masses_from_chirp(chirp_f, float(q))
-            m_tot = (m1f + m2f) / (1 + z) if z else (m1f + m2f)
-            return (
-                m_tot,
-                f"chirp mass + q={float(q):.2f}",
-                f"m1 ≈ {m1f/(1+z) if z else m1f:.1f} M☉, "
-                f"m2 ≈ {m2f/(1+z) if z else m2f:.1f} M☉",
-            )
-        m_tot = chirp_f / (1 + z) if z else chirp_f
-        return m_tot, "chirp mass (без q)", "индивидуальные массы не оценены"
-    except Exception:
-        return None, "", ""
+    if q is not None and q > 0:
+        m1f, m2f = masses_from_chirp(chirp, q)
+        m_tot = (m1f + m2f) / (1 + z) if z else (m1f + m2f)
+        return (
+            m_tot,
+            f"chirp mass + q={q:.2f}",
+            f"m1 ≈ {m1f/(1+z) if z else m1f:.1f} M☉, "
+            f"m2 ≈ {m2f/(1+z) if z else m2f:.1f} M☉",
+        )
+
+    m_tot = chirp / (1 + z) if z else chirp
+    return m_tot, "chirp mass (без q)", "индивидуальные массы не оценены"
 
 
 # ============================================================================
@@ -153,25 +184,17 @@ def simbad_cone(ra: float, dec: float, radius_arcsec: float) -> list[dict]:
 # GRACEDB POLL + ДЕТАЛИ СОБЫТИЯ
 # ============================================================================
 
-def parse_iso_ts(s: Optional[str]) -> float:
-    if not s:
-        return 0.0
-    try:
-        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
-    except Exception:
-        return 0.0
-
-
-@st.cache_data(ttl=30, show_spinner=False)
-def gracedb_poll(since_iso: str, limit: int = 30) -> list[dict]:
+@st.cache_data(ttl=60, show_spinner=False)
+def gracedb_poll(since_iso: str, limit: int = 30, allow_fallback: bool = True) -> list[dict]:
     """
-    Берем последние superevents без сложного query (GraceDB отдаёт 400 на created:>),
-    фильтруем по времени локально.
+    Тянем последние 200 superevents, парсим created, фильтруем по since.
+    Если в окне пусто и allow_fallback=True — возвращаем последние доступные
+    и помечаем _fallback=True.
     """
     try:
         r = requests.get(
             GRACEDB_URL,
-            params={"format": "json", "count": 100},
+            params={"format": "json", "count": 200},
             timeout=25,
         )
         r.raise_for_status()
@@ -180,17 +203,24 @@ def gracedb_poll(since_iso: str, limit: int = 30) -> list[dict]:
         st.error(f"GraceDB ошибка: {exc}")
         return []
 
-    since_ts = parse_iso_ts(since_iso)
-    out: list[dict] = []
     for ev in events:
-        ts = parse_iso_ts(ev.get("created"))
-        if ts >= since_ts:
-            ev_copy = dict(ev)
-            ev_copy["_ts"] = ts
-            out.append(ev_copy)
+        ev["_ts"] = parse_iso_ts(ev.get("created"))
+        ev["_fallback"] = False
 
-    out.sort(key=lambda e: e.get("_ts", 0), reverse=True)
-    return out[:limit]
+    events_sorted = sorted(events, key=lambda e: e["_ts"], reverse=True)
+    since_ts = parse_iso_ts(since_iso)
+    in_window = [e for e in events_sorted if e["_ts"] >= since_ts]
+
+    if in_window:
+        return in_window[:limit]
+
+    if allow_fallback and events_sorted:
+        fallback = events_sorted[:limit]
+        for e in fallback:
+            e["_fallback"] = True
+        return fallback
+
+    return []
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -198,7 +228,7 @@ def fetch_event_details(event_url: Optional[str]) -> dict:
     if not event_url:
         return {}
     try:
-        r = requests.get(event_url, timeout=15)
+        r = requests.get(event_url, params={"format": "json"}, timeout=15)
         if r.ok:
             return r.json()
     except Exception:
@@ -236,57 +266,36 @@ def classify_and_score(sig: Signal, has_catalog_hit: bool) -> Candidate:
     cand = Candidate(signal=sig, catalog_hit=has_catalog_hit)
     p = sig.parameters
 
-    # --- скоринг ---
     if not has_catalog_hit:
         cand.novelty_score += 2
         cand.reasons.append("нет совпадений в каталогах (+2)")
     else:
         cand.reasons.append("есть совпадение в каталоге — проверить вручную")
 
-    far = p.get("far")
-    if far is not None:
-        try:
-            if float(far) < 1e-7:
-                cand.novelty_score += 1
-                cand.reasons.append(f"низкий FAR={float(far):.2e} (+1)")
-        except Exception:
-            pass
+    far = to_float(p.get("far"))
+    if far is not None and far < 1e-7:
+        cand.novelty_score += 1
+        cand.reasons.append(f"низкий FAR={far:.2e} (+1)")
 
-    p_astro = p.get("p_astro")
-    if p_astro is not None:
-        try:
-            if float(p_astro) > 0.9:
-                cand.novelty_score += 1
-                cand.reasons.append(f"высокий p_astro={float(p_astro):.2f} (+1)")
-        except Exception:
-            pass
+    p_astro = to_float(p.get("p_astro"))
+    if p_astro is not None and p_astro > 0.9:
+        cand.novelty_score += 1
+        cand.reasons.append(f"высокий p_astro={p_astro:.2f} (+1)")
 
     labels = [str(x).upper() for x in (p.get("labels") or [])]
     if any("TERRESTRIAL" in l for l in labels):
         cand.disqualified = True
         cand.reasons.append("метка Terrestrial — не астрофизический сигнал")
 
-    # --- классификация ---
     if sig.channel == "gracedb":
         why: list[str] = []
-        if far is not None:
-            try:
-                if float(far) < 1e-8:
-                    why.append(f"FAR={float(far):.1e}")
-            except Exception:
-                pass
-        if p_astro is not None:
-            try:
-                if float(p_astro) > 0.9:
-                    why.append(f"p_astro={float(p_astro):.2f}")
-            except Exception:
-                pass
-        if any("BBH" in l for l in labels):
-            why.append("метка BBH")
-        if any("BNS" in l for l in labels):
-            why.append("метка BNS")
-        if any("NSBH" in l for l in labels):
-            why.append("метка NSBH")
+        if far is not None and far < 1e-8:
+            why.append(f"FAR={far:.1e}")
+        if p_astro is not None and p_astro > 0.9:
+            why.append(f"p_astro={p_astro:.2f}")
+        for lab in ("BBH", "BNS", "NSBH"):
+            if any(lab in l for l in labels):
+                why.append(f"метка {lab}")
 
         if why:
             cand.hypothesis = "кандидат в GW-слияние"
@@ -321,23 +330,25 @@ def process_superevent(ev: dict) -> Candidate:
     ts = ev.get("_ts") or parse_iso_ts(ev.get("created"))
 
     links = ev.get("links") or {}
-    ev_url = links.get("preferred_event") or links.get("event")
+    ev_url = (
+        links.get("preferred_event")
+        or links.get("event")
+        or ev.get("preferred_event")
+    )
     details = fetch_event_details(ev_url)
-
-    # GraceDB иногда кладёт параметры в details или в extra/parameters
     extra = details.get("extra") or {}
     params_block = details.get("parameters") or {}
 
     def pick(key: str):
         for src in (details, extra, params_block, ev):
-            if key in src and src[key] is not None:
+            if isinstance(src, dict) and src.get(key) is not None:
                 return src[key]
         return None
 
     params = {
         "superevent_id": ev.get("superevent_id"),
-        "far": ev.get("far"),
-        "p_astro": ev.get("p_astro"),
+        "far": ev.get("far") if ev.get("far") is not None else pick("far"),
+        "p_astro": ev.get("p_astro") if ev.get("p_astro") is not None else pick("p_astro"),
         "labels": list(ev.get("labels", [])),
         "preferred_event": ev.get("preferred_event"),
         "chirp_mass": pick("chirp_mass") or pick("chirp_mass_source"),
@@ -356,14 +367,14 @@ def process_superevent(ev: dict) -> Candidate:
     sig = Signal(
         channel="gracedb",
         timestamp=ts,
-        ra=float(ra) if ra is not None else None,
-        dec=float(dec) if dec is not None else None,
-        error_deg=float(error_deg) if error_deg is not None else None,
+        ra=to_float(ra),
+        dec=to_float(dec),
+        error_deg=to_float(error_deg),
         parameters=params,
         source_id=ev.get("superevent_id"),
+        is_fallback=bool(ev.get("_fallback")),
     )
 
-    # crossmatch по SIMBAD, если есть координаты
     cat_hit = False
     cat_name = None
     cat_details = "координат нет — crossmatch не выполнен"
@@ -387,7 +398,7 @@ def process_superevent(ev: dict) -> Candidate:
 
 
 # ============================================================================
-# ДЕМО-СИГНАЛ (если нет живых событий)
+# ДЕМО-СИГНАЛ
 # ============================================================================
 
 def demo_candidate() -> Candidate:
@@ -427,12 +438,23 @@ def render_card(cand: Candidate) -> None:
     else:
         border = "🟡"
 
-    title = f"{border} {sig.source_id or 'без id'}  ·  score={cand.novelty_score}"
+    fallback_tag = "  [архив вне окна]" if sig.is_fallback else ""
+    title = (
+        f"{border} {sig.source_id or 'без id'}  ·  "
+        f"score={cand.novelty_score}{fallback_tag}"
+    )
+
     with st.expander(title, expanded=cand.novelty_score >= 3):
         col1, col2 = st.columns([1, 1])
 
         with col1:
             st.markdown(f"**Канал:** `{sig.channel}`")
+            ts_str = (
+                datetime.fromtimestamp(sig.timestamp, tz=timezone.utc)
+                .strftime("%Y-%m-%d %H:%M:%S UTC")
+                if sig.timestamp else "—"
+            )
+            st.markdown(f"**Время:** {ts_str}")
             st.markdown(f"**Гипотеза:** {cand.hypothesis}")
             st.markdown(f"**Уверенность:** {cand.confidence}")
             if cand.alternatives:
@@ -454,7 +476,7 @@ def render_card(cand: Candidate) -> None:
                 if cand.mass_note:
                     st.caption(f"метод: {cand.mass_note}")
             else:
-                st.markdown("**Масса:** не указана в данных GraceDB")
+                st.markdown("**Масса:** нет в данных GraceDB")
 
         st.markdown("**Причины скоринга:**")
         for r in cand.reasons:
@@ -471,26 +493,20 @@ def render_card(cand: Candidate) -> None:
         for i, item in enumerate(cand.checklist):
             st.checkbox(item, key=f"{key_base}_{i}")
 
+        mass_line = (
+            f"Mass: {cand.mass_msun:.2f} M☉\n" if cand.mass_msun else "Mass: n/a\n"
+        )
+        rg_line = f"r_g: {cand.rg_km:,.1f} km\n" if cand.rg_km else ""
+        draft = (
+            f"Subject: Candidate {sig.source_id}\n\n"
+            f"Channel: {sig.channel}\n"
+            f"Hypothesis: {cand.hypothesis}\n"
+            f"{mass_line}{rg_line}"
+            f"Checklist: {len(cand.checklist)} items\n"
+            f"(Черновик — проверить вручную перед отправкой)"
+        )
         with st.form(f"alert_form_{sig.source_id}"):
-            st.text_area(
-                "Черновик заявки (GCN/ATel):",
-                value=(
-                    f"Subject: Candidate {sig.source_id}\n\n"
-                    f"Channel: {sig.channel}\n"
-                    f"Hypothesis: {cand.hypothesis}\n"
-                    f"Mass: {cand.mass_msun:.2f} M☉\n" if cand.mass_msun else
-                    f"Subject: Candidate {sig.source_id}\n\n"
-                    f"Channel: {sig.channel}\n"
-                    f"Hypothesis: {cand.hypothesis}\n"
-                    f"Mass: n/a\n"
-                ) + (
-                    f"r_g: {cand.rg_km:,.1f} km\n" if cand.rg_km else ""
-                ) + (
-                    f"Checklist: {len(cand.checklist)} items\n"
-                    "(Черновик — проверить вручную перед отправкой)"
-                ),
-                height=120,
-            )
+            st.text_area("Черновик заявки (GCN/ATel):", value=draft, height=120)
             st.form_submit_button("📋 Скопировать (человек отправляет)")
 
 
@@ -507,9 +523,12 @@ def main() -> None:
         if channel != "gracedb":
             st.info("Этот адаптер в разработке. Пока работает GraceDB.")
 
-        hours = st.slider("За сколько часов смотреть", 1, 168, 24)
-        limit = st.slider("Максимум событий", 5, 100, 30)
+        hours = st.slider("За сколько часов смотреть", 1, 720, 72)
+        limit = st.slider("Максимум событий", 5, 100, 20)
         min_score = st.slider("Мин. novelty score", 0, 5, 0)
+        allow_fallback = st.checkbox(
+            "Если в окне пусто — показать последние в GraceDB", value=True
+        )
         show_dq = st.checkbox("Показать дисквалифицированные", value=False)
         demo_mode = st.checkbox("Показать демо-кандидата", value=False)
 
@@ -517,7 +536,7 @@ def main() -> None:
             st.cache_data.clear()
 
         st.divider()
-        st.caption("v0.4 · Streamlit Community Cloud")
+        st.caption("v0.5 · Streamlit Community Cloud")
         st.caption("⚠️ Выдаёт кандидатов, не подтверждённые открытия.")
 
     since_dt = datetime.now(timezone.utc) - timedelta(hours=hours)
@@ -529,15 +548,24 @@ def main() -> None:
         candidates.append(demo_candidate())
 
     with st.spinner("Опрашиваю GraceDB..."):
-        events = gracedb_poll(since, limit=limit)
+        events = gracedb_poll(since, limit=limit, allow_fallback=allow_fallback)
 
     if not events and not demo_mode:
         st.warning(
-            "Событий не найдено за указанный период. "
-            "Увеличь окно часов, нажми «Опросить GraceDB» или включи «Показать демо-кандидата»."
+            "GraceDB не вернул событий. Нажми «Опросить GraceDB» или включи "
+            "«Показать демо-кандидата»."
         )
     elif events:
-        st.success(f"Найдено {len(events)} superevents (с {since} UTC)")
+        fallback_count = sum(1 for e in events if e.get("_fallback"))
+        if fallback_count == len(events):
+            st.warning(
+                f"За последние {hours} ч событий нет — показаны последние доступные "
+                f"в GraceDB (вне окна)."
+            )
+        else:
+            st.success(
+                f"Найдено {len(events)} superevents (окно {hours} ч, с {since} UTC)"
+            )
 
     for ev in events:
         try:
@@ -555,7 +583,7 @@ def main() -> None:
         st.info("Ни один кандидат не прошёл фильтр.")
         return
 
-    filtered.sort(key=lambda c: (-c.novelty_score, c.signal.timestamp), reverse=False)
+    filtered.sort(key=lambda c: (c.novelty_score, c.signal.timestamp), reverse=True)
 
     tab1, tab2 = st.tabs(["🟢 Кандидаты", "📊 Сводка"])
 
@@ -577,6 +605,7 @@ def main() -> None:
             rows.append({
                 "id": c.signal.source_id,
                 "score": c.novelty_score,
+                "fallback": "да" if c.signal.is_fallback else "нет",
                 "гипотеза": c.hypothesis,
                 "уверенность": c.confidence,
                 "масса M☉": f"{c.mass_msun:.2f}" if c.mass_msun else "—",
