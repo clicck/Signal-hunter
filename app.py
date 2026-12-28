@@ -82,7 +82,9 @@ def check_novelty_and_authorship(oid, ra, dec, ndet, conf):
         status_box, table_box = st.empty(), st.empty()
 if st.session_state.found_list:
     table_box.dataframe(pd.DataFrame(st.session_state.found_list), column_config={"Карточка": st.column_config.LinkColumn("Открыть и подать в TNS")}, use_container_width=True)
-
+status_box, table_box = st.empty(), st.empty()
+if st.session_state.found_list:
+    table_box.dataframe(pd.DataFrame(st.session_state.found_list), column_config={"Карточка": st.column_config.LinkColumn("Открыть и подать в TNS")}, use_container_width=True)
 if st.session_state.running:
     api = "https://api.alerce." + "online/ztf/v1/objects/"
     site = "https://alerce." + "online/object/"
