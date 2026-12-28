@@ -1,5 +1,5 @@
 """
-Signal Hunter v1.5 — реальные данные GraceDB + skymap + SIMBAD + GWTC + эталонный звук похожего объекта.
+Signal Hunter v1.6 — реальные данные GraceDB + skymap + SIMBAD + GWTC + рабочий эталонный звук GWOSC.
 Без нейросети. Без выдуманных координат/масс/звуков.
 """
 
@@ -43,7 +43,7 @@ SIMBAD_TAP = "https://simbad.cds.unistra.fr/simbad/sim-tap/sync"
 GWTC_JSON = "https://gwosc.org/eventapi/json/GWTC/"
 
 HEADERS = {
-    "User-Agent": "SignalHunter/1.5",
+    "User-Agent": "SignalHunter/1.6 (astrophysics tool)",
     "Accept": "application/json",
 }
 
@@ -117,6 +117,7 @@ class ReferenceAudio:
     ref_class: str = ""
     source: str = ""
     warning: str = ""
+    debug: str = ""
 
 
 @dataclass
@@ -627,7 +628,7 @@ def crossmatch_simbad(ra: Optional[float], dec: Optional[float], radius_arcsec: 
 
 
 # ============================================================================
-# GWTC: проверка, известно ли событие
+# GWTC
 # ============================================================================
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -663,7 +664,7 @@ def is_in_gwtc(sid: str, pref_id: Optional[str]) -> bool:
 
 
 # ============================================================================
-# ЭТАЛОННЫЙ ЗВУК ПОХОЖЕГО ПОДТВЕРЖДЁННОГО ОБЪЕКТА (GWOSC)
+# РЕАЛЬНЫЙ ЗВУК GWOSC (ИСПРАВЛЕНО: ПРЯМЫЕ URL + 32s HDF5 + ВЕРНЫЙ SAMPLE RATE)
 # ============================================================================
 
 def pcm16_wav_bytes(samples: Any, rate: int) -> bytes:
@@ -678,78 +679,220 @@ def pcm16_wav_bytes(samples: Any, rate: int) -> bytes:
     return buf.getvalue()
 
 
+def _extract_strain_and_fs(content: bytes, url: str) -> tuple[Optional[Any], Optional[int], str]:
+    try:
+        with h5py.File(io.BytesIO(content), "r") as f:
+            strain = None
+            if "strain/Strain" in f:
+                strain = np.asarray(f["strain/Strain"], dtype=float)
+            else:
+                def _visit(name, obj):
+                    nonlocal strain
+                    if strain is None and isinstance(obj, h5py.Dataset) and obj.ndim == 1:
+                        if "strain" in name.lower() or name.endswith("Strain"):
+                            strain = np.asarray(obj[...], dtype=float)
+                f.visititems(_visit)
+
+            if strain is None or len(strain) < 1000:
+                return None, None, "в HDF5 не найден 1D strain dataset"
+
+            fs = None
+            for key in ("meta/Detector/sample_rate", "meta/sample_rate", "meta/GPS/sample_rate"):
+                if key in f:
+                    try:
+                        fs = int(round(float(f[key][()])))
+                        if fs > 0:
+                            break
+                    except Exception:
+                        pass
+            if fs is None:
+                low = url.lower()
+                if "_16_" in low or "16384" in low:
+                    fs = 16384
+                elif "_4_" in low or "4096" in low:
+                    fs = 4096
+                else:
+                    fs = 4096
+
+            return strain, fs, ""
+    except Exception as exc:
+        return None, None, f"HDF5 ошибка: {exc}"
+
+
+def _strain_to_wav(strain: Any, fs: int) -> bytes:
+    n = len(strain)
+    dur = n / float(fs)
+    # Берём 5 секунд вокруг середины 32-секундного куска (там момент слияния)
+    center = n // 2
+    half = int(2.5 * fs)
+    a = max(0, center - half)
+    b = min(n, center + half)
+    seg = strain[a:b].copy()
+    if len(seg) < fs:
+        seg = strain.copy()
+
+    # Убираем DC
+    seg = seg - np.mean(seg)
+
+    # Полосовой фильтр 30–350 Гц
+    nyq = fs / 2.0
+    low = max(5.0, 30.0) / nyq
+    high = min(0.95, 350.0 / nyq)
+    if low < high < 1.0:
+        sos = butter(4, [low, high], btype="bandpass", output="sos")
+        try:
+            seg = sosfiltfilt(sos, seg)
+        except Exception:
+            pass
+
+    # Плавные fade in/out (0.15 s)
+    fade_n = min(len(seg) // 4, int(0.15 * fs))
+    if fade_n > 10:
+        ramp = np.linspace(0.0, 1.0, fade_n)
+        seg[:fade_n] *= ramp
+        seg[-fade_n:] *= ramp[::-1]
+
+    # Нормализация
+    scale = float(np.percentile(np.abs(seg), 99.5))
+    if scale <= 0:
+        scale = float(np.max(np.abs(seg))) or 1.0
+    seg = seg / scale
+
+    # Ресемплинг в 22050 Гц для лёгкого WAV (опционально)
+    target_fs = 22050
+    if fs > target_fs:
+        ratio = fs / float(target_fs)
+        new_len = int(len(seg) / ratio)
+        idx = np.linspace(0, len(seg) - 1, new_len)
+        seg = np.interp(idx, np.arange(len(seg)), seg)
+        fs_out = target_fs
+    else:
+        fs_out = fs
+
+    return pcm16_wav_bytes(seg, fs_out)
+
+
+REFERENCE_EVENTS = {
+    "BNS": [
+        {
+            "name": "GW170817",
+            "label": "подтверждённое слияние нейтронных звёзд (BNS)",
+            "urls": [
+                "https://gwosc.org/archive/O2/1187008882/H-H1_LOSC_4_V2-1187008864-32.hdf5",
+                "https://www.gw-openscience.org/archive/O2/1187008882/H-H1_LOSC_4_V2-1187008864-32.hdf5",
+            ],
+        },
+    ],
+    "IMBH": [
+        {
+            "name": "GW190521",
+            "label": "подтверждённое слияние с образованием IMBH",
+            "urls": [
+                "https://gwosc.org/archive/O3a/1242442967/H-H1_LOSC_4_V2-1242442944-32.hdf5",
+                "https://gwosc.org/archive/O3a/1242442967/H-H1_LOSC_4_V1-1242442944-32.hdf5",
+                "https://www.gw-openscience.org/archive/O3a/1242442967/H-H1_LOSC_4_V2-1242442944-32.hdf5",
+            ],
+        },
+    ],
+    "BBH": [
+        {
+            "name": "GW150914",
+            "label": "подтверждённое слияние чёрных дыр звёздной массы (BBH)",
+            "urls": [
+                "https://gwosc.org/archive/O1/1126259462/H-H1_LOSC_4_V2-1126259446-32.hdf5",
+                "https://www.gw-openscience.org/archive/O1/1126259462/H-H1_LOSC_4_V2-1126259446-32.hdf5",
+                "https://gwosc.org/archive/O1/1126259462/H-H1_LOSC_16_V1-1126259446-32.hdf5",
+            ],
+        },
+    ],
+}
+
+
 @st.cache_data(ttl=86400, show_spinner=False)
-def reference_gw_audio(ref_event: str) -> Optional[bytes]:
+def fetch_reference_wav(category: str, idx: int = 0) -> dict:
     """
-    Скачивает реальные strain-данные подтверждённого события GWOSC (H1),
-    фильтрует 30-350 Гц и возвращает WAV.
+    Возвращает dict с wav_bytes или debug-ошибкой для эталонного события.
     """
     if not AUDIO_LIBS_OK:
-        return None
-    try:
-        from gwosc.locate import get_urls
-        urls = get_urls(ref_event, detector="H1", duration=4, sampling_rate=4096)
-        if not urls:
-            urls = get_urls(ref_event, detector="L1", duration=4, sampling_rate=4096)
-        if not urls:
-            return None
-        r = requests.get(urls[0], timeout=45, headers={"User-Agent": HEADERS["User-Agent"]})
-        r.raise_for_status()
+        return {"error": "scipy/h5py/numpy не установлены"}
 
-        with h5py.File(io.BytesIO(r.content), "r") as f:
-            strain = np.asarray(f["strain/Strain"], dtype=float)
-            fs = float(f["meta/GPS"]["sample_rate"][()]) if "meta" in f else 4096.0
+    items = REFERENCE_EVENTS.get(category) or REFERENCE_EVENTS["BBH"]
+    item = items[min(idx, len(items) - 1)]
+    name = item["name"]
+    label = item["label"]
 
-        fs = int(round(fs))
-        sos = butter(4, [30.0, 350.0], btype="bandpass", fs=fs, output="sos")
-        filtered = sosfiltfilt(sos, strain)
-        scale = float(np.percentile(np.abs(filtered), 99.5))
-        if scale <= 0:
-            scale = float(np.max(np.abs(filtered))) or 1.0
-        filtered = filtered / scale
-        return pcm16_wav_bytes(filtered, fs)
-    except Exception:
-        return None
+    errors: list[str] = []
+    for url in item["urls"]:
+        try:
+            r = requests.get(
+                url,
+                timeout=45,
+                headers={"User-Agent": HEADERS["User-Agent"]},
+                allow_redirects=True,
+            )
+            if not r.ok:
+                errors.append(f"{url} -> HTTP {r.status_code}")
+                continue
+            strain, fs, err = _extract_strain_and_fs(r.content, url)
+            if err or strain is None or fs is None:
+                errors.append(f"{url} -> {err}")
+                continue
+            wav = _strain_to_wav(strain, fs)
+            return {
+                "wav_bytes": wav,
+                "ref_name": name,
+                "ref_class": label,
+                "url": url,
+                "debug": f"OK: {name}, {len(strain)/fs:.1f}s @ {fs} Hz -> WAV {len(wav)} B",
+            }
+        except Exception as exc:
+            errors.append(f"{url} -> {exc}")
+
+    return {
+        "error": "Не удалось скачать эталонный звук. " + " | ".join(errors[:3]),
+        "ref_name": name,
+        "ref_class": label,
+    }
+
+
+def pick_reference_category(cand: Candidate) -> str:
+    key = (cand.mass.class_label or "").lower()
+    if "bns" in key or "нейтрон" in key:
+        return "BNS"
+    if "imbh" in key or "промежуточн" in key:
+        return "IMBH"
+    return "BBH"
 
 
 def get_reference_audio_for_candidate(cand: Candidate) -> ReferenceAudio:
-    """
-    Для нового кандидата собственного звука нет.
-    Возвращает эталонный звук реального похожего объекта с явной пометкой.
-    """
-    label = (cand.mass.class_label or "").lower()
-    if "bns" in label or "нейтрон" in label:
-        ref_name, ref_class = "GW170817", "подтверждённое слияние нейтронных звёзд (BNS)"
-    elif "imbh" in label or "промежуточн" in label:
-        ref_name, ref_class = "GW190521", "подтверждённое слияние с образованием IMBH"
-    else:
-        ref_name, ref_class = "GW150914", "подтверждённое слияние чёрных дыр звёздной массы (BBH)"
-
-    wav = reference_gw_audio(ref_name)
-    if not wav:
+    cat = pick_reference_category(cand)
+    res = fetch_reference_wav(cat, 0)
+    if "error" in res:
         return ReferenceAudio(
             available=False,
-            ref_name=ref_name,
-            ref_class=ref_class,
+            ref_name=res.get("ref_name", ""),
+            ref_class=res.get("ref_class", ""),
             source="GWOSC",
             warning=(
-                f"Эталонный звук {ref_name} сейчас недоступен (GWOSC/gwosc не ответил). "
+                f"Эталонный звук {res.get('ref_name', cat)} сейчас недоступен: {res['error']}. "
                 "Никакой поддельный звук не показывается."
             ),
+            debug=res["error"],
         )
 
     return ReferenceAudio(
         available=True,
-        wav_bytes=wav,
-        ref_name=ref_name,
-        ref_class=ref_class,
-        source="GWOSC (реальные strain-данные LIGO, полоса 30–350 Гц)",
+        wav_bytes=res["wav_bytes"],
+        ref_name=res["ref_name"],
+        ref_class=res["ref_class"],
+        source=f"GWOSC HDF5 ({res['url']}), полоса 30–350 Гц, 5 c вокруг слияния",
         warning=(
             f"⚠️ Это НЕ звук кандидата {cand.source_id}. "
             f"У нового кандидата ещё нет собственной опубликованной записи. "
             f"Ниже — sonification реальных данных подтверждённого похожего объекта: "
-            f"{ref_name} ({ref_class}). Это эталон для сравнения."
+            f"{res['ref_name']} ({res['ref_class']}). Это эталон для сравнения."
         ),
+        debug=res["debug"],
     )
 
 
@@ -1021,12 +1164,15 @@ def render_card(cand: Candidate) -> None:
                 st.warning(ref.warning)
                 st.caption(f"Эталон: {ref.ref_name} — {ref.ref_class}. Источник: {ref.source}.")
                 st.caption(
-                    "Как это сделано: скачаны реальные strain-данные GWOSC, "
-                    "применён полосовой фильтр 30–350 Гц, сигнал нормализован и переведён в WAV. "
-                    "Это акустическое представление эталона, а не звук кандидата."
+                    "Это реальные strain-данные GWOSC, полоса 30–350 Гц, окно 5 с вокруг слияния, "
+                    "переведённые в слышимый WAV. Не звук кандидата."
                 )
+                if ref.debug:
+                    st.caption(f"diag: {ref.debug}")
             else:
                 st.info(ref.warning)
+                if ref.debug:
+                    st.caption(f"diag: {ref.debug}")
 
         if cand.debug_files:
             with st.expander(f"Диагностика: файлы события ({len(cand.debug_files)})"):
@@ -1057,16 +1203,16 @@ def render_card(cand: Candidate) -> None:
 
 
 def main() -> None:
-    st.title("🔭 Signal Hunter v1.5")
+    st.title("🔭 Signal Hunter v1.6")
     st.caption(
-        "Только реальные данные GraceDB → skymap FITS → SIMBAD → GWTC. "
-        "Звук — эталон подтверждённого похожего объекта, с явной подписью."
+        "Реальный GraceDB → skymap FITS → SIMBAD → GWTC. "
+        "Звук — эталон подтверждённого похожего объекта из GWOSC, с явной подписью."
     )
 
     if not SKYMAP_OK:
         st.error("healpy / astropy не установлены — skymap не будет читаться.")
     if not AUDIO_LIBS_OK:
-        st.warning("scipy / h5py / gwosc не установлены — эталонный звук будет недоступен.")
+        st.warning("scipy / h5py / numpy не установлены — эталонный звук будет недоступен.")
 
     with st.sidebar:
         st.header("⚙️ Настройки")
@@ -1074,12 +1220,12 @@ def main() -> None:
         limit = st.slider("Макс. событий GraceDB", 5, 50, 10)
         allow_fallback = st.checkbox("Если пусто — показать последние в GraceDB", value=True)
         only_new = st.checkbox("Показывать только новых кандидатов (скрыть DQ и GWTC)", value=False)
-        if st.button("🔄 Обновить GraceDB", type="primary"):
+        if st.button("🔄 Обновить GraceDB и звук", type="primary"):
             st.cache_data.clear()
 
         st.divider()
         st.caption("⚠️ Кандидаты ≠ подтверждённые открытия.")
-        st.caption("Звук под объектом — всегда эталон похожего подтверждённого объекта, не звук кандидата.")
+        st.caption("Звук под объектом — эталон похожего подтверждённого объекта, не звук кандидата.")
 
     since = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%S")
 
@@ -1087,7 +1233,7 @@ def main() -> None:
         events = gracedb_poll(since, limit=limit, allow_fallback=allow_fallback)
 
     if not events:
-        st.warning("GraceDB не вернул событий. Нажми «Обновить GraceDB» или увеличь окно.")
+        st.warning("GraceDB не вернул событий. Нажми «Обновить» или увеличь окно.")
         return
 
     fb_count = sum(1 for e in events if e.get("_fallback"))
