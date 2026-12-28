@@ -48,7 +48,7 @@ if st.session_state.running:
     page = st.session_state.page_num
     status_box.info(f"🔍 Сканирую поток телескопа (пакет №{page}, порог >= {min_conf}%)...")
     try:
-            url = f"{api}?classifier=lc_classifier&class=SN&probability={min_conf/100.0}&ndet={min_ndet}&firstmjd=61041&page={page}&page_size=15"
+        url = f"{api}?classifier=lc_classifier&class=SN&probability={min_conf/100.0}&ndet={min_ndet}&firstmjd=61041&page={page}&page_size=15"
         items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=35).json().get("items", [])
         if not items:
             status_box.warning("Достигнут конец потока по заданным фильтрам.")
