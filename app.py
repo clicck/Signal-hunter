@@ -5,15 +5,15 @@ import pandas as pd
 
 st.set_page_config(page_title="Timur Gurov — Авто-детектор ZTF 2026", layout="wide")
 st.title("🔭 Непрерывный детектор транзиентов ZTF (2026) — Timur Gurov")
-st.caption("Ищет свежие космические взрывы 2026 года (ZTF26...) до нажатия кнопки остановки и подсвечивает зелёным супер-кандидатов.")
+st.caption("Перебирает весь свежий поток 2026 года (ZTF26...) по кругу до нажатия кнопки остановки и подсвечивает зелёным супер-кандидатов.")
 
 for k, v in [("running", False), ("found_list", []), ("page_num", 1), ("seen_oids", set()), ("last_super", None)]:
     if k not in st.session_state:
         st.session_state[k] = v
 
 c1, c2 = st.columns(2)
-min_conf = c1.slider("Минимальная уверенность классификатора (%)", 50, 95, 60)
-min_ndet = c2.slider("Минимум подтверждённых замеров", 3, 15, 4)
+min_conf = c1.slider("Минимальная уверенность классификатора (%)", 30, 95, 50)
+min_ndet = c2.slider("Минимум подтверждённых замеров", 3, 15, 3)
 
 b1, b2, b3 = st.columns(3)
 if b1.button("▶️ Запустить автопоиск (до нажатия Паузы)", type="primary"):
@@ -26,11 +26,13 @@ if b3.button("🗑 Очистить список"):
 CLASSES = {
     "SN": "Сверхновая (SN)", "SNIa": "Сверхновая типа Ia", "SNII": "Сверхновая типа II",
     "SLSN": "Сверхъяркая сверхновая", "CV/Nova": "Новая / Катаклизмическая (CV)",
-    "Microlensing": "Гравитационное микролинзирование"
+    "Microlensing": "Гравитационное микролинзирование", "Periodic": "Периодическая переменная",
+    "AGN": "Активное ядро галактики", "QSO": "Квазар", "Blazar": "Блазар",
+    "YSO": "Молодая звезда", "RRL": "Переменная RR Лиры", "CEP": "Цефеида", "E": "Затменная двойная"
 }
 
 def highlight_super(row):
-    if "СУПЕР КАНДИДАТ" in str(row["Статус"]):
+    if "СУПЕР КАНДИДАТ" in str(row.get("Статус", "")):
         return ["background-color: #1b5e20; color: #ffffff; font-weight: bold"] * len(row)
     return [""] * len(row)
 
@@ -73,15 +75,17 @@ if st.session_state.running:
     api = "https://api.alerce." + "online/ztf/v1/objects/"
     site = "https://alerce." + "online/object/"
     page = st.session_state.page_num
-    status_box.info(f"🔄 Автопоиск работает непрерывно... Сканирую пакет №{page} (нажми «⏹ Остановить поиск» для выключения)")
+    status_box.info(f"🔄 Непрерывный перебор неба... Пакет №{page} | Проверено объектов: {len(st.session_state.seen_oids)} (нажми «⏹ Остановить поиск» для паузы)")
 
     try:
-        url = f"{api}?classifier=lc_classifier&class=SNIa&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=25&order_by=lastmjd&order_mode=DESC"
+        url = f"{api}?classifier=lc_classifier&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=25&order_by=lastmjd&order_mode=DESC"
         items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).json().get("items", [])
 
         if not items:
-            status_box.warning("Достигнут конец потока по выбранным настройкам. Автопоиск остановлен.")
-            st.session_state.running = False
+            status_box.info("🔄 Дошли до конца списка — начинаю новый круг с 1-й страницы через 5 сек...")
+            st.session_state.page_num = 1
+            time.sleep(5)
+            st.rerun()
         else:
             beep_now = False
             for obj in items:
@@ -90,14 +94,16 @@ if st.session_state.running:
                     continue
                 st.session_state.seen_oids.add(oid)
 
+                raw_cls = obj.get("class", "")
+                if raw_cls in ("AGN", "QSO", "Blazar", "Periodic", "RRL", "CEP", "E"):
+                    continue
+
                 ra = round(float(obj.get("meanra", 0)), 5)
                 dec = round(float(obj.get("meandec", 0)), 5)
                 ndet = int(obj.get("ndet", 0))
                 conf = round(float(obj.get("probability", 0)) * 100, 1)
-                raw_cls = obj.get("class", "SNIa")
                 cls_name = CLASSES.get(raw_cls, raw_cls)
 
-                # Проверка на привязку к известным каталогам
                 is_free = False
                 try:
                     xm = requests.get(f"{api}{oid}/xmatch", timeout=4).json()
@@ -152,3 +158,4 @@ if st.session_state.running:
         status_box.warning("⏳ Сервер телескопа задумался — повторяю запрос через 3 секунды...")
         time.sleep(3)
         st.rerun()
+
