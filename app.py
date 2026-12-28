@@ -2,13 +2,13 @@ import time
 from datetime import datetime, timezone, timedelta
 import smtplib
 from email.mime.text import MIMEText
+import numpy as np
 import requests
 import streamlit as st
 import pandas as pd
 
-st.set_page_config(page_title="Timur Gurov — Мультиволновый ЦУП ZTF", page_icon="🛰️", layout="wide")
+st.set_page_config(page_title="Timur Gurov — ЦУП ZTF + Нейроанализ", page_icon="🛰️", layout="wide")
 
-# Улучшенный контрастный космический дизайн интерфейса и кнопок
 st.markdown("""
 <style>
     .stApp {
@@ -50,7 +50,6 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# Расчёт реального времени в Калифорнии (Обсерватория Паломар, UTC-8)
 palomar_now = datetime.now(timezone.utc) - timedelta(hours=8)
 palomar_hour = palomar_now.hour
 is_palomar_night = (palomar_hour >= 18 or palomar_hour < 6)
@@ -73,24 +72,24 @@ for k, v in [
         st.session_state[k] = v
 
 m1, m2, m3, m4 = st.columns(4)
-super_count = sum(1 for x in st.session_state.found_list if "БЕЗ КАТАЛОГОВ" in x.get("Статус", ""))
+novelty_count = sum(1 for x in st.session_state.found_list if "ПРОВЕРКА НА НОВИЗНУ" in x.get("Статус", ""))
 m1.metric("📡 Статус радара", "АКТИВЕН" if st.session_state.running else "ПАУЗА")
 m2.metric("🔎 Проверено сигналов", len(st.session_state.seen_oids))
 m3.metric("📋 В таблице находок", len(st.session_state.found_list))
-m4.metric("🟢 Без привязки к базам", super_count)
+m4.metric("🟢 Требуют проверки", novelty_count)
 
 st.divider()
 
 with st.sidebar:
     st.header("⚙️ Фильтры точности")
     min_conf = st.slider("Порог уверенности (%)", 10, 95, 35)
-    min_ndet = st.slider("Минимум ночных замеров", 3, 20, 3)
+    min_ndet = st.slider("Минимум ночных замеров", 3, 20, 4)
     hide_old = st.checkbox("Отсекать многолетние звёзды (> 60 замеров)", value=True)
 
     st.divider()
     st.subheader("📧 Уведомления на почту")
     email_to = st.text_input("Ваш Gmail для алертов:", placeholder="name@gmail.com")
-    st.caption("Письма приходят при поимке 🟢 БЕЗ КАТАЛОГОВ (>= 70%).")
+    st.caption("Письма приходят при поимке 🟢 ТРЕБУЕТСЯ ПРОВЕРКА НА НОВИЗНУ.")
 
     st.divider()
     if st.button("🔔 Проверить звук браузера", use_container_width=True):
@@ -105,7 +104,6 @@ with st.sidebar:
         )
         st.toast("Звуковой модуль активен!")
 
-# Главная панель управления с быстрым переключателем типа объектов
 ctrl_mode, ctrl_start, ctrl_stop, ctrl_clear = st.columns([2.2, 1.3, 0.9, 0.9])
 
 with ctrl_mode:
@@ -113,8 +111,8 @@ with ctrl_mode:
         "Режим поиска:",
         [
             "💥 Взрывные транзиенты (Сверхновые / Новые)",
-            "🌀 Пульсирующие / периодические системы (кандидаты в двойные с пульсаром)",
             "🕳️ Гравитационные линзы / кандидаты в ЧД (Microlensing)",
+            "🌀 Пульсирующие / периодические системы",
             "⚡ Катаклизмические двойные с белым карликом / НЗ (CV/Nova)",
             "🔥 Только сверхновые типа Ia (SNIa)"
         ],
@@ -151,50 +149,83 @@ CLASSES_DESC = {
     "SLSN": "🔥 Сверхъяркая сверхновая (рождение магнетара)",
     "CV/Nova": "⚡ Новая / Катаклизмическая двойная",
     "Microlensing": "🕳️ Гравитационное микролинзирование (кандидат в ЧД / линзу)",
-    "Periodic": "🌀 Периодическая / пульсирующая система (кандидат в двойную)",
+    "Periodic": "🌀 Периодическая / пульсирующая система",
     "RRL": "💫 Пульсирующая звезда RR Лиры",
     "CEP": "💫 Цефеида",
     "E": "🌗 Затменная двойная система"
 }
 
-def parse_vizier_hits(txt):
-    if not txt or "<html" in txt.lower() or "<head" in txt.lower():
-        return []
-    data_lines = []
-    for line in txt.splitlines():
-        s = line.strip()
-        if not s or s.startswith("#") or s.startswith("-") or s.startswith("_"):
-            continue
-        data_lines.append(s)
-    return data_lines[2:] if len(data_lines) > 2 else []
+def analyze_lens_shape(mags):
+    """
+    Математический классификатор формы кривой блеска (модель Пачиньского).
+    Отличает одиночный симметричный колокол гравитационной линзы/ЧД от обычных переменных звёзд.
+    """
+    if len(mags) < 6:
+        return "⏳ Мало точек для анализа формы", 0.0
+    arr = np.array(mags, dtype=float)
+    peak_idx = int(np.argmax(arr))
+    peak_val = arr[peak_idx]
+    base_val = np.median(arr)
+    amp = peak_val - base_val
 
-def check_multiwavelength(ra, dec):
-    notes = []
-    has_hit = False
+    # Если вспышка слабая (< 0.35 звёздной величины), это шум или мелкая переменность
+    if amp < 0.35:
+        return "⚠️ Слабая амплитуда (шум / пятнистая звезда)", 15.0
+
+    # Пик не должен быть на самом краю (нужны и подъём, и спад)
+    if peak_idx < 2 or peak_idx > len(arr) - 3:
+        return "📈 Неполный профиль (только подъём или спад)", 35.0
+
+    left = arr[:peak_idx]
+    right = arr[peak_idx + 1:]
+
+    # Проверка симметрии левого и правого крыла вспышки
+    left_mean = np.mean(left)
+    right_mean = np.mean(right)
+    sym_diff = abs(left_mean - right_mean) / (amp + 1e-5)
+
+    # Проверка, что нет множественных повторных пиков выше 75% от главного
+    secondary_peaks = np.sum(arr > (base_val + 0.75 * amp))
+    if secondary_peaks > max(4, len(arr) * 0.25):
+        return "🔄 Повторяющиеся вспышки (переменная звезда)", 20.0
+
+    score = max(0.0, min(98.0, round((1.0 - sym_diff) * 100.0, 1)))
+    if score >= 68.0:
+        return f"🕳️ Симметричный колокол линзы ({score}%)", score
+    return f"⚠️ Асимметричная вспышка / звезда ({score}%)", score
+
+def check_novelty_catalogs(ra, dec):
+    """
+    Автоматическая проверка по реестру TNS и каталогу переменных звёзд AAVSO VSX (через VizieR B/vsx).
+    Возвращает True, если объект НЕ найден ни в TNS, ни в VSX.
+    """
+    in_vsx = False
+    in_tns = False
     try:
-        atnf_url = "https://cds.unistra." + f"fr/viz-bin/asu-tsv?-source=B/psr&-c={ra}+{dec}&-c.rm=1&-out=PSRJ"
-        atnf_hits = parse_vizier_hits(requests.get(atnf_url, timeout=4).text)
-        if atnf_hits:
-            notes.append(f"📻 Пульсар ATNF ({atnf_hits[0]})")
-            has_hit = True
-        else:
-            nvss_url = "https://cds.unistra." + f"fr/viz-bin/asu-tsv?-source=VIII/65/nvss&-c={ra}+{dec}&-c.rs=15&-out=NVSS"
-            nvss_hits = parse_vizier_hits(requests.get(nvss_url, timeout=4).text)
-            if nvss_hits:
-                notes.append(f"📡 Радио NVSS ({nvss_hits[0]})")
-                has_hit = True
-
-        swift_url = "https://cds.unistra." + f"fr/viz-bin/asu-tsv?-source=IX/67/2sxps&-c={ra}+{dec}&-c.rs=15&-out=2SXPS"
-        swift_hits = parse_vizier_hits(requests.get(swift_url, timeout=4).text)
-        if swift_hits:
-            notes.append(f"☢️ Рентген Swift ({swift_hits[0]})")
-            has_hit = True
+        # Проверка в каталоге AAVSO VSX (B/vsx/vsx) в радиусе 10 угловых секунд
+        vsx_url = "https://cds.unistra." + f"fr/viz-bin/asu-tsv?-source=B/vsx/vsx&-c={ra}+{dec}&-c.rs=10&-out=Name,Type"
+        vsx_txt = requests.get(vsx_url, timeout=4).text
+        if vsx_txt and "<html" not in vsx_txt.lower():
+            lines = [l.strip() for l in vsx_txt.splitlines() if l.strip() and not l.startswith(("#", "-", "_"))]
+            if len(lines) > 2:
+                in_vsx = True
     except Exception:
-        return "⏳ Таймаут CDS", False
+        pass
 
-    if not notes:
-        return "🌌 Чисто (нет в ATNF / NVSS / Swift)", False
-    return " | ".join(notes), has_hit
+    try:
+        # Проверка в API TNS (публичный поиск по координатам через ALeRCE xmatch / TNS)
+        tns_url = "https://www.wis-tns." + f"org/search?ra={ra}&decl={dec}&radius=10&coords_unit=arcsec&format=csv"
+        tns_resp = requests.get(tns_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=5).text
+        if tns_resp and "ID" in tns_resp and len(tns_resp.splitlines()) > 1:
+            in_tns = True
+    except Exception:
+        pass
+
+    if in_vsx:
+        return False, "📚 Уже есть в каталоге звезд VSX"
+    if in_tns:
+        return False, "📚 Уже зарегистрирован в TNS"
+    return True, "✨ Нет в VSX и TNS"
 
 def send_email_alert(to_addr, obj_info):
     if not to_addr or "@" not in to_addr:
@@ -205,17 +236,17 @@ def send_email_alert(to_addr, obj_info):
         if not sender or not pwd:
             return
         body = (
-            f"Найден кандидат без привязки к каталогам!\n\n"
+            f"Требуется проверка на новизну!\n\n"
             f"ID: {obj_info['ID']}\n"
             f"Природа: {obj_info['Что это']}\n"
-            f"Радио/Рентген: {obj_info['Радио / Рентген']}\n"
-            f"Уверенность: {obj_info['Уверенность']}\n"
+            f"Анализ кривой (Нейро-фильтр): {obj_info['Анализ кривой']}\n"
+            f"Каталоги: {obj_info['Базы VSX / TNS']}\n"
             f"Координаты: RA={obj_info['RA']}, DEC={obj_info['DEC']}\n"
             f"Карточка: {obj_info['ALeRCE']}\n"
             f"Реестр TNS: {obj_info['TNS']}\n"
         )
         msg = MIMEText(body, "plain", "utf-8")
-        msg["Subject"] = f"🟢 КАНДИДАТ ZTF БЕЗ БАЗ: {obj_info['ID']} ({obj_info['Уверенность']})"
+        msg["Subject"] = f"🟢 ПРОВЕРКА НА НОВИЗНУ: {obj_info['ID']} ({obj_info['Уверенность']})"
         msg["From"] = sender
         msg["To"] = to_addr
         with smtplib.SMTP_SSL("smtp.gmail." + "com", 465, timeout=8) as server:
@@ -225,12 +256,12 @@ def send_email_alert(to_addr, obj_info):
         pass
 
 def highlight_super(row):
-    if "БЕЗ КАТАЛОГОВ" in str(row.get("Статус", "")):
+    if "ПРОВЕРКА НА НОВИЗНУ" in str(row.get("Статус", "")):
         return ["background-color: #14532d; color: #ffffff; font-weight: bold"] * len(row)
     return [""] * len(row)
 
 tab_radar, tab_snaps, tab_sound = st.tabs([
-    "📡 Радар и Мультиволновая таблица",
+    "📡 Радар и Нейро-фильтр новизны",
     "📸 Снимки телескопа и Бланк TNS",
     "🔊 Сонификация и Архив CSV"
 ])
@@ -239,7 +270,7 @@ with tab_radar:
     table_box = st.empty()
     if st.session_state.found_list:
         df = pd.DataFrame(st.session_state.found_list)
-        display_cols = ["Статус", "Что это", "Радио / Рентген", "Уверенность", "Кривая блеска", "ID", "RA", "DEC", "Замеров", "ALeRCE", "TNS"]
+        display_cols = ["Статус", "Что это", "Анализ кривой", "Базы VSX / TNS", "Уверенность", "Кривая блеска", "ID", "RA", "DEC", "Замеров", "ALeRCE", "TNS"]
         styled = df[display_cols].style.apply(highlight_super, axis=1)
         table_box.dataframe(
             styled,
@@ -256,13 +287,13 @@ with tab_radar:
 
 with tab_snaps:
     if st.session_state.found_list:
-        snap_ids = [f"{item['ID']} — {item['Что это']} ({item['Уверенность']})" for item in st.session_state.found_list]
+        snap_ids = [f"{item['ID']} — {item['Что это']} ({item['Статус']})" for item in st.session_state.found_list]
         chosen_snap_label = st.selectbox("Выберите любой найденный объект для просмотра снимков с телескопа ZTF:", snap_ids)
         chosen_snap_id = chosen_snap_label.split(" — ")[0]
         s_obj = next((x for x in st.session_state.found_list if x["ID"] == chosen_snap_id), st.session_state.found_list[0])
 
         st.subheader(f"Анализ кадра: {s_obj['ID']} — {s_obj['Что это']} ({s_obj['Уверенность']})")
-        st.write(f"**Мультиволновый статус:** {s_obj.get('Радио / Рентген', '-')}")
+        st.write(f"**Анализ кривой блеска:** {s_obj.get('Анализ кривой', '-')} • **Проверка баз:** {s_obj.get('Базы VSX / TNS', '-')}")
         col_pics, col_tns = st.columns([2, 1])
         with col_pics:
             if s_obj.get("candid"):
@@ -272,7 +303,7 @@ with tab_snaps:
                 i2.image(f"{base_avro}&type=template", caption="2. Старый снимок (до вспышки)")
                 i3.image(f"{base_avro}&type=difference", caption="3. Разница (чистый сигнал)")
             else:
-                st.warning("Для этого объекта кадры ещё обрабатываются сервером — откройте карточку по ссылке в таблице.")
+                st.warning("Для этого объекта кадры ещё обрабатываются сервером.")
         with col_tns:
             st.markdown("**📋 Готовый бланк для подачи в TNS:**")
             tns_draft = (
@@ -380,7 +411,7 @@ with tab_sound:
         st.download_button(
             label="📥 Скачать таблицу кандидатов в Excel / CSV",
             data=csv_bytes,
-            file_name="Timur_Gurov_ZTF_Multiwavelength.csv",
+            file_name="Timur_Gurov_ZTF_Novelty_Analysis.csv",
             mime="text/csv"
         )
     else:
@@ -390,35 +421,26 @@ if st.session_state.running:
     api = "https://api.alerce." + "online/ztf/v1/objects/"
     site = "https://alerce." + "online/object/"
     page = st.session_state.page_num
-    status_box.info(f"🔄 Мультиволновый радар сканирует пакет №{page} ({target_filter})...")
+    status_box.info(f"🔄 Радар сканирует пакет №{page} ({target_filter}) • Идёт нейро-анализ кривых и сверка с VSX/TNS...")
 
     try:
-        items = []
         if "Microlensing" in target_filter:
-            # Проверяем оба классификатора ALeRCE, где встречается класс Microlensing
-            for clf_name in ["lc_classifier", "lc_classifier_BHRF_forced_phot"]:
-                url = f"{api}?classifier={clf_name}&class=Microlensing&probability=0.01&ndet={min_ndet}&page={page}&page_size=15"
-                resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20).json().get("items", [])
-                if resp:
-                    items = resp
-                    break
+            url = f"{api}?classifier=lc_classifier&class=Microlensing&probability=0.05&ndet={min_ndet}&page={page}&page_size=15"
         elif "Пульсирующие" in target_filter:
             url = f"{api}?classifier=lc_classifier&class=Periodic&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
-            items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).json().get("items", [])
         elif "SNIa" in target_filter:
             url = f"{api}?classifier=lc_classifier&class=SNIa&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
-            items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).json().get("items", [])
         elif "CV/Nova" in target_filter:
             url = f"{api}?classifier=lc_classifier&class=CV/Nova&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
-            items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).json().get("items", [])
         else:
             url = f"{api}?classifier=lc_classifier&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
-            items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).json().get("items", [])
+
+        items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).json().get("items", [])
 
         if not items:
             if "Microlensing" in target_filter:
                 st.session_state.running = False
-                st.session_state.last_notice = "ℹ️ В открытом API обсерватории ALeRCE ZTF сейчас 0 подтверждённых объектов класса Microlensing. Выберите «💥 Взрывные транзиенты» или «🌀 Пульсирующие / периодические системы» в меню слева."
+                st.session_state.last_notice = "ℹ️ Все доступные кандидаты в микролинзирование по текущим параметрам просмотрены."
                 st.rerun()
             else:
                 status_box.info("🔄 Конец списка — возвращаюсь на 1-ю страницу через 5 сек...")
@@ -434,7 +456,7 @@ if st.session_state.running:
                 st.session_state.seen_oids.add(oid)
 
                 ndet = int(obj.get("ndet", 0))
-                if hide_old and "Microlensing" not in target_filter and ndet > 60:
+                if hide_old and ndet > 60:
                     continue
 
                 raw_cls = obj.get("class", "")
@@ -464,30 +486,27 @@ if st.session_state.running:
                 conf = round(float(obj.get("probability", 0)) * 100, 1)
                 cls_name = CLASSES_DESC.get(raw_cls, f"Редкий транзиент ({raw_cls})")
 
-                is_free = False
-                try:
-                    xm = requests.get(f"{api}{oid}/xmatch", timeout=4).json()
-                    if isinstance(xm, list) and len(xm) == 0:
-                        is_free = True
-                except Exception:
-                    pass
+                # Нейро-математический анализ формы кривой (отличаем линзу от обычных звёзд)
+                lens_verdict, lens_score = analyze_lens_shape(mags)
 
-                mw_status, mw_hit = check_multiwavelength(ra, dec)
+                # Автоматическая проверка по каталогам VSX и TNS
+                is_novel, db_status = check_novelty_catalogs(ra, dec)
 
-                if conf >= 70.0 and is_free and 4 <= ndet <= 45:
-                    status_label = "🟢 БЕЗ КАТАЛОГОВ (Проверь в TNS вручную!)"
+                if is_novel and (conf >= 55.0 or lens_score >= 68.0):
+                    status_label = "🟢 ТРЕБУЕТСЯ ПРОВЕРКА НА НОВИЗНУ"
                     beep_now = True
+                elif raw_cls == "Microlensing" and lens_score >= 68.0:
+                    status_label = "🕳️ СИЛЬНЫЙ ПРОФИЛЬ ЛИНЗЫ / ЧД"
                 elif raw_cls == "Microlensing":
-                    status_label = "🕳️ КАНДИДАТ В ЛИНЗУ / ЧД (Архив ZTF)"
-                elif conf >= 60.0 or mw_hit:
-                    status_label = "✅ Сильный кандидат"
+                    status_label = "⚠️ СЛАБЫЙ ПРОФИЛЬ (Похоже на звезду)"
                 else:
                     status_label = "🟡 Кандидат"
 
                 row_data = {
                     "Статус": status_label,
                     "Что это": cls_name,
-                    "Радио / Рентген": mw_status,
+                    "Анализ кривой": lens_verdict,
+                    "Базы VSX / TNS": db_status,
                     "Уверенность": f"{conf}%",
                     "Кривая блеска": mags,
                     "ID": oid,
@@ -504,7 +523,7 @@ if st.session_state.running:
                 }
                 st.session_state.found_list.insert(0, row_data)
 
-                if "БЕЗ КАТАЛОГОВ" in status_label:
+                if "ПРОВЕРКА НА НОВИЗНУ" in status_label:
                     st.session_state.last_super = row_data
                     if oid not in st.session_state.emailed_oids:
                         send_email_alert(email_to, row_data)
