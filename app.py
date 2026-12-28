@@ -34,7 +34,7 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 st.title("🛰️ Мультиволновый Центр Управления ZTF + Радио/Рентген — Timur Gurov")
-st.caption("Оптика ZTF • Радиокаталоги ATNF/NVSS • Рентгеновские и гамма-обзоры Swift/Fermi • Кривые блеска • Сонификация • Реестр TNS")
+st.caption("Оптика ZTF • Радиокаталоги ATNF/NVSS • Рентгеновские обзоры Swift • Кривые блеска • Сонификация • Реестр TNS")
 
 for k, v in [
     ("running", False),
@@ -47,7 +47,6 @@ for k, v in [
     if k not in st.session_state:
         st.session_state[k] = v
 
-# Верхняя панель живых счётчиков
 m1, m2, m3, m4 = st.columns(4)
 super_count = sum(1 for x in st.session_state.found_list if "СУПЕР" in x.get("Статус", ""))
 m1.metric("📡 Статус радара", "АКТИВЕН" if st.session_state.running else "ПАУЗА")
@@ -62,13 +61,13 @@ with st.sidebar:
     target_filter = st.selectbox(
         "Целевой поток:",
         [
-            "Все взрывные и редкие сигналы",
+            "Все свежие взрывные сигналы",
             "Только сверхновые (SNIa / SNII / SLSN)",
             "Только новые и двойные системы (CV/Nova)",
-            "Только гравитационные линзы / ЧД (Microlensing)"
+            "Гравитационные линзы / ЧД (Microlensing)"
         ]
     )
-    min_conf = st.slider("Порог уверенности (%)", 30, 95, 50)
+    min_conf = st.slider("Порог уверенности (%)", 25, 95, 35)
     min_ndet = st.slider("Минимум ночных замеров", 3, 20, 3)
 
     st.divider()
@@ -120,32 +119,28 @@ CLASSES_DESC = {
 }
 
 def check_multiwavelength(ra, dec):
-    """Честная проверка координат по радиокаталогу пульсаров ATNF, радиообзору NVSS и рентгену Swift."""
     notes = []
     has_radio_or_xray = False
     try:
-        # 1. Каталог радиопульсаров ATNF (B/psr) в радиусе 1 угловой минуты
         atnf_url = "https://cds.unistra." + f"fr/viz-bin/asu-tsv?-source=B/psr&-c={ra}+{dec}&-c.rm=1&-out=PSRJ"
         atnf_txt = requests.get(atnf_url, timeout=4).text
         atnf_rows = [l for l in atnf_txt.splitlines() if l and not l.startswith(("#", "-"))]
         if len(atnf_rows) > 2:
-            notes.append(f"📻 Известный пульсар ATNF ({atnf_rows[2].strip()})")
+            notes.append(f"📻 Пульсар ATNF ({atnf_rows[2].strip()})")
             has_radio_or_xray = True
         else:
-            # 2. Радиообзор всего неба NVSS (VIII/65) в радиусе 15 угловых секунд
             nvss_url = "https://cds.unistra." + f"fr/viz-bin/asu-tsv?-source=VIII/65/nvss&-c={ra}+{dec}&-c.rs=15&-out=NVSS"
             nvss_txt = requests.get(nvss_url, timeout=4).text
             nvss_rows = [l for l in nvss_txt.splitlines() if l and not l.startswith(("#", "-"))]
             if len(nvss_rows) > 2:
-                notes.append("📡 Радиоисточник NVSS рядом")
+                notes.append("📡 Радиоисточник NVSS")
                 has_radio_or_xray = True
 
-        # 3. Рентгеновский каталог космического телескопа Swift (IX/67) в радиусе 15 угловых секунд
         swift_url = "https://cds.unistra." + f"fr/viz-bin/asu-tsv?-source=IX/67/2sxps&-c={ra}+{dec}&-c.rs=15&-out=2SXPS"
         swift_txt = requests.get(swift_url, timeout=4).text
         swift_rows = [l for l in swift_txt.splitlines() if l and not l.startswith(("#", "-"))]
         if len(swift_rows) > 2:
-            notes.append("☢️ Рентген Swift рядом")
+            notes.append("☢️ Рентген Swift")
             has_radio_or_xray = True
     except Exception:
         return "⏳ Ошибка связи с CDS", False
@@ -349,21 +344,28 @@ if st.session_state.running:
 
     try:
         class_query = ""
+        sort_part = "&order_by=firstmjd&order_mode=DESC"
         if "сверхновые" in target_filter:
             class_query = "&class=SNIa"
         elif "двойные" in target_filter:
             class_query = "&class=CV/Nova"
         elif "линзы" in target_filter:
             class_query = "&class=Microlensing"
+            sort_part = ""
 
-        url = f"{api}?classifier=lc_classifier{class_query}&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
+        url = f"{api}?classifier=lc_classifier{class_query}&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15{sort_part}"
         items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).json().get("items", [])
 
         if not items:
-            status_box.info("🔄 Конец списка — возвращаюсь на 1-ю страницу через 5 сек...")
-            st.session_state.page_num = 1
-            time.sleep(5)
-            st.rerun()
+            if "линзы" in target_filter:
+                status_box.success("✅ Все доступные кандидаты в гравитационные линзы/ЧД из базы выгружены!")
+                st.session_state.running = False
+                st.rerun()
+            else:
+                status_box.info("🔄 Конец списка — возвращаюсь на 1-ю страницу через 5 сек...")
+                st.session_state.page_num = 1
+                time.sleep(5)
+                st.rerun()
         else:
             beep_now = False
             for obj in items:
@@ -373,7 +375,7 @@ if st.session_state.running:
                 st.session_state.seen_oids.add(oid)
 
                 raw_cls = obj.get("class", "")
-                if raw_cls in ("AGN", "QSO", "Blazar", "YSO"):
+                if raw_cls in ("AGN", "QSO", "Blazar", "YSO", "Periodic", "RRL", "CEP", "E"):
                     continue
 
                 firstmjd = float(obj.get("firstmjd", 0))
@@ -413,7 +415,7 @@ if st.session_state.running:
                 if conf >= 70.0 and is_free and 4 <= ndet <= 45:
                     status_label = "🔥 СУПЕР КАНДИДАТ (Свободен!)"
                     beep_now = True
-                elif conf >= 65.0 or mw_hit:
+                elif conf >= 60.0 or mw_hit:
                     status_label = "✅ Сильный кандидат"
                 else:
                     status_label = "🟡 Кандидат"
@@ -463,6 +465,6 @@ if st.session_state.running:
             st.rerun()
 
     except Exception:
-        status_box.warning("⏳ Сервер телескопа задумался — повторяю через 3 секунды...")
+        status_box.warning("⏳ Сервер телескопа задумался — повторяю запрос через 3 секунды...")
         time.sleep(3)
         st.rerun()
