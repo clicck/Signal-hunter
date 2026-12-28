@@ -7,7 +7,7 @@ import pandas as pd
 
 st.set_page_config(page_title="Timur Gurov — Пульт астрофизика ZTF", layout="wide")
 st.title("🔭 Пульт детектора транзиентов ZTF (2026) — Timur Gurov")
-st.caption("Анти-астероид фильтр, кривые блеска, расшифровка типа объекта, уведомления на почту, бланк TNS и архив находок.")
+st.caption("Анти-астероид фильтр, кривые блеска, расшифровка типа объекта, уведомления на почту, бланк TNS, архив находок и сонификация.")
 
 for k, v in [
     ("running", False),
@@ -20,13 +20,11 @@ for k, v in [
     if k not in st.session_state:
         st.session_state[k] = v
 
-# Настройки фильтров
 c1, c2, c3 = st.columns(3)
 min_conf = c1.slider("Минимальная уверенность (%)", 30, 95, 50)
 min_ndet = c2.slider("Минимум замеров (снимков)", 3, 15, 3)
 max_age_days = c3.slider("Макс. возраст вспышки (дней)", 2, 60, 14)
 
-# Поле для почты
 email_to = st.text_input("📧 Почта для уведомлений о супер-кандидатах (оставь пустым, если не нужно):", value="")
 
 b1, b2, b3 = st.columns(3)
@@ -73,7 +71,7 @@ def send_email_alert(to_addr, obj_info):
         msg["Subject"] = f"🔥 СУПЕР КАНДИДАТ ZTF: {obj_info['ID']} ({obj_info['Уверенность']})"
         msg["From"] = sender
         msg["To"] = to_addr
-        with smtplib.SMTP_SSL("gmail.com", 465, timeout=8) as server:
+        with smtplib.SMTP_SSL("smtp.gmail." + "com", 465, timeout=8) as server:
             server.login(sender, pwd)
             server.send_message(msg)
     except Exception:
@@ -91,11 +89,13 @@ super_box = st.container()
 def render_table():
     if st.session_state.found_list:
         df = pd.DataFrame(st.session_state.found_list)
-        styled = df.style.apply(highlight_super, axis=1)
+        display_cols = ["Статус", "Что это", "Уверенность", "Возраст (дн.)", "Кривая блеска", "ID", "RA", "DEC", "Замеров", "ALeRCE", "TNS"]
+        df_view = df[display_cols]
+        styled = df_view.style.apply(highlight_super, axis=1)
         table_box.dataframe(
             styled,
             column_config={
-                "Кривая блеска": st.column_config.LineChartColumn("Яркость (график)", y_min=14, y_max=22),
+                "Кривая блеска": st.column_config.LineChartColumn("Яркость (график)", y_min=0, y_max=8),
                 "ALeRCE": st.column_config.LinkColumn("Карточка"),
                 "TNS": st.column_config.LinkColumn("Поиск в TNS")
             },
@@ -104,7 +104,6 @@ def render_table():
 
 render_table()
 
-# Блок супер-кандидата: 3 снимка с телескопа + готовый бланк TNS
 if st.session_state.last_super:
     s_obj = st.session_state.last_super
     with super_box:
@@ -164,7 +163,6 @@ if st.session_state.running:
                 if age_days > max_age_days:
                     continue
 
-                # Запрос детекций: анти-астероид и кривая блеска
                 dets = []
                 try:
                     dets = requests.get(f"{api}{oid}/detections", timeout=5).json()
@@ -175,11 +173,9 @@ if st.session_state.running:
                 if isinstance(dets, list) and dets:
                     ras = [float(d.get("ra", 0)) for d in dets if d.get("ra")]
                     decs = [float(d.get("dec", 0)) for d in dets if d.get("dec")]
-                    # Фильтр анти-астероид: если сдвиг больше 2 угловых секунд — это движущийся объект
                     if ras and decs and ((max(ras) - min(ras)) > 0.0006 or (max(decs) - min(decs)) > 0.0006):
                         continue
-                    # Переворачиваем яркость для наглядности графика (чем выше пик, тем ярче вспышка)
-                    mags = [round(22.0 - float(d.get("magpsf", 20.0)), 2) for d in dets if d.get("magpsf")]
+                    mags = [round(max(0.1, 22.0 - float(d.get("magpsf", 20.0))), 2) for d in dets if d.get("magpsf")]
                     candid = dets[-1].get("candid")
                     first_mag = round(float(dets[0].get("magpsf", 0)), 2)
                     flt = "g" if dets[0].get("fid") == 1 else "r"
@@ -255,7 +251,52 @@ if st.session_state.running:
         time.sleep(3)
         st.rerun()
 
-# Раздел истории и скачивания архива
+st.divider()
+st.subheader("🔊 Сонификация: послушать кривую блеска найденного объекта")
+st.caption("Переводит реальные ночные замеры яркости выбранной звезды или вспышки в звук (чем ярче вспышка, тем выше тон).")
+
+if st.session_state.found_list:
+    obj_ids = [f"{item['ID']} — {item['Что это']} ({item['Уверенность']})" for item in st.session_state.found_list]
+    selected_label = st.selectbox("Выбери пойманный объект из таблицы:", obj_ids)
+    selected_id = selected_label.split(" — ")[0]
+    selected_obj = next((x for x in st.session_state.found_list if x["ID"] == selected_id), None)
+
+    if selected_obj and selected_obj.get("Кривая блеска"):
+        mags_arr = selected_obj["Кривая блеска"]
+        if st.button("🎵 Проиграть звук этого космического сигнала"):
+            st.components.v1.html(
+                f"""<script>
+                (function() {{
+                    var vals = {mags_arr};
+                    if (!vals || vals.length === 0) return;
+                    var ctx = new (window.AudioContext || window.webkitAudioContext)();
+                    var minV = Math.min.apply(null, vals);
+                    var maxV = Math.max.apply(null, vals);
+                    var span = (maxV - minV) || 1;
+                    vals.forEach(function(v, idx) {{
+                        var osc = ctx.createOscillator();
+                        var gain = ctx.createGain();
+                        osc.type = 'sine';
+                        var freq = 240 + ((v - minV) / span) * 860;
+                        var tStart = ctx.currentTime + idx * 0.22;
+                        osc.frequency.setValueAtTime(freq, tStart);
+                        gain.gain.setValueAtTime(0.25, tStart);
+                        gain.gain.exponentialRampToValueAtTime(0.001, tStart + 0.20);
+                        osc.connect(gain);
+                        gain.connect(ctx.destination);
+                        osc.start(tStart);
+                        osc.stop(tStart + 0.21);
+                    }});
+                }})();
+                </script>""",
+                height=0
+            )
+            st.success(f"Воспроизвожу {len(mags_arr)} замеров яркости объекта **{selected_id}**!")
+    else:
+        st.warning("У этого объекта пока мало точек яркости для построения звуковой дорожки.")
+else:
+    st.info("Сначала поймай хотя бы один сигнал в таблицу выше — и здесь появится плеер для его озвучки.")
+
 st.divider()
 st.subheader("📜 Журнал истории находок — Timur Gurov")
 if st.session_state.found_list:
