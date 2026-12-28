@@ -6,34 +6,51 @@ import requests
 import streamlit as st
 import pandas as pd
 
-st.set_page_config(page_title="Timur Gurov — Честный ЦУП ZTF", page_icon="🛰️", layout="wide")
+st.set_page_config(page_title="Timur Gurov — Мультиволновый ЦУП ZTF", page_icon="🛰️", layout="wide")
 
+# Улучшенный контрастный космический дизайн интерфейса и кнопок
 st.markdown("""
 <style>
     .stApp {
-        background: radial-gradient(circle at top right, #0d1b2a, #05080f 80%);
-        color: #e0e6ed;
+        background: radial-gradient(circle at top right, #0f2035, #05080f 85%);
+        color: #f0f4f8;
     }
     div[data-testid="stMetric"] {
-        background: rgba(16, 32, 54, 0.75);
-        border: 1px solid #1e3a5f;
-        padding: 12px 16px;
+        background: rgba(16, 34, 58, 0.85);
+        border: 1px solid #264b77;
+        padding: 14px 18px;
         border-radius: 12px;
-        box-shadow: 0 4px 15px rgba(0,0,0,0.4);
+        box-shadow: 0 4px 15px rgba(0,0,0,0.45);
     }
     div.stButton > button {
+        background-color: #162a45;
+        color: #e2e8f0;
+        border: 1px solid #2c5282;
         border-radius: 10px;
         font-weight: 600;
         padding: 0.55rem 1rem;
         transition: all 0.2s ease;
     }
     div.stButton > button:hover {
+        background-color: #1e3a5f;
+        border-color: #38bdf8;
+        color: #ffffff;
         transform: translateY(-1px);
-        box-shadow: 0 4px 12px rgba(0, 180, 216, 0.35);
+        box-shadow: 0 4px 12px rgba(56, 189, 248, 0.25);
+    }
+    div.stButton > button[kind="primary"] {
+        background-color: #b91c1c;
+        border-color: #ef4444;
+        color: #ffffff;
+    }
+    div.stButton > button[kind="primary"]:hover {
+        background-color: #dc2626;
+        box-shadow: 0 4px 14px rgba(239, 68, 68, 0.4);
     }
 </style>
 """, unsafe_allow_html=True)
 
+# Расчёт реального времени в Калифорнии (Обсерватория Паломар, UTC-8)
 palomar_now = datetime.now(timezone.utc) - timedelta(hours=8)
 palomar_hour = palomar_now.hour
 is_palomar_night = (palomar_hour >= 18 or palomar_hour < 6)
@@ -49,7 +66,8 @@ for k, v in [
     ("seen_oids", set()),
     ("last_super", None),
     ("emailed_oids", set()),
-    ("last_filter", "")
+    ("last_filter", ""),
+    ("last_notice", "")
 ]:
     if k not in st.session_state:
         st.session_state[k] = v
@@ -87,7 +105,7 @@ with st.sidebar:
         )
         st.toast("Звуковой модуль активен!")
 
-# Главная панель управления с быстрым переключателем типа объектов прямо здесь
+# Главная панель управления с быстрым переключателем типа объектов
 ctrl_mode, ctrl_start, ctrl_stop, ctrl_clear = st.columns([2.2, 1.3, 0.9, 0.9])
 
 with ctrl_mode:
@@ -105,10 +123,12 @@ with ctrl_mode:
     if target_filter != st.session_state.last_filter:
         st.session_state.last_filter = target_filter
         st.session_state.page_num = 1
+        st.session_state.last_notice = ""
 
 with ctrl_start:
     if st.button("▶️ ЗАПУСТИТЬ ПОИСК", type="primary", use_container_width=True):
         st.session_state.running = True
+        st.session_state.last_notice = ""
         st.rerun()
 with ctrl_stop:
     if st.button("⏹ ПАУЗА", use_container_width=True):
@@ -116,10 +136,12 @@ with ctrl_stop:
         st.rerun()
 with ctrl_clear:
     if st.button("🗑 ОЧИСТИТЬ", use_container_width=True):
-        st.session_state.found_list, st.session_state.seen_oids, st.session_state.page_num, st.session_state.last_super = [], set(), 1, None
+        st.session_state.found_list, st.session_state.seen_oids, st.session_state.page_num, st.session_state.last_super, st.session_state.last_notice = [], set(), 1, None, ""
         st.rerun()
 
 status_box = st.empty()
+if st.session_state.last_notice and not st.session_state.running:
+    status_box.warning(st.session_state.last_notice)
 
 CLASSES_DESC = {
     "SN": "💥 Сверхновая (взрыв звезды)",
@@ -233,9 +255,12 @@ with tab_radar:
         table_box.info("Выберите режим вверху и нажмите «▶️ ЗАПУСТИТЬ ПОИСК».")
 
 with tab_snaps:
-    target_snap_obj = st.session_state.last_super if st.session_state.last_super else (st.session_state.found_list[0] if st.session_state.found_list else None)
-    if target_snap_obj:
-        s_obj = target_snap_obj
+    if st.session_state.found_list:
+        snap_ids = [f"{item['ID']} — {item['Что это']} ({item['Уверенность']})" for item in st.session_state.found_list]
+        chosen_snap_label = st.selectbox("Выберите любой найденный объект для просмотра снимков с телескопа ZTF:", snap_ids)
+        chosen_snap_id = chosen_snap_label.split(" — ")[0]
+        s_obj = next((x for x in st.session_state.found_list if x["ID"] == chosen_snap_id), st.session_state.found_list[0])
+
         st.subheader(f"Анализ кадра: {s_obj['ID']} — {s_obj['Что это']} ({s_obj['Уверенность']})")
         st.write(f"**Мультиволновый статус:** {s_obj.get('Радио / Рентген', '-')}")
         col_pics, col_tns = st.columns([2, 1])
@@ -247,7 +272,7 @@ with tab_snaps:
                 i2.image(f"{base_avro}&type=template", caption="2. Старый снимок (до вспышки)")
                 i3.image(f"{base_avro}&type=difference", caption="3. Разница (чистый сигнал)")
             else:
-                st.warning("Для этого объекта кадры ещё обрабатываются сервером.")
+                st.warning("Для этого объекта кадры ещё обрабатываются сервером — откройте карточку по ссылке в таблице.")
         with col_tns:
             st.markdown("**📋 Готовый бланк для подачи в TNS:**")
             tns_draft = (
@@ -269,7 +294,7 @@ with tab_sound:
     st.caption("Преобразует реальные ночные замеры блеска выбранного объекта в звуковую волну с учётом его профиля.")
     if st.session_state.found_list:
         obj_ids = [f"{item['ID']} — {item['Что это']} ({item['Уверенность']})" for item in st.session_state.found_list]
-        selected_label = st.selectbox("Выберите пойманный объект:", obj_ids)
+        selected_label = st.selectbox("Выберите пойманный объект для озвучки:", obj_ids)
         selected_id = selected_label.split(" — ")[0]
         selected_obj = next((x for x in st.session_state.found_list if x["ID"] == selected_id), None)
 
@@ -368,23 +393,32 @@ if st.session_state.running:
     status_box.info(f"🔄 Мультиволновый радар сканирует пакет №{page} ({target_filter})...")
 
     try:
+        items = []
         if "Microlensing" in target_filter:
-            url = f"{api}?classifier=lc_classifier&class=Microlensing&probability=0.05&ndet={min_ndet}&page={page}&page_size=15"
+            # Проверяем оба классификатора ALeRCE, где встречается класс Microlensing
+            for clf_name in ["lc_classifier", "lc_classifier_BHRF_forced_phot"]:
+                url = f"{api}?classifier={clf_name}&class=Microlensing&probability=0.01&ndet={min_ndet}&page={page}&page_size=15"
+                resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20).json().get("items", [])
+                if resp:
+                    items = resp
+                    break
         elif "Пульсирующие" in target_filter:
             url = f"{api}?classifier=lc_classifier&class=Periodic&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
+            items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).json().get("items", [])
         elif "SNIa" in target_filter:
             url = f"{api}?classifier=lc_classifier&class=SNIa&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
+            items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).json().get("items", [])
         elif "CV/Nova" in target_filter:
             url = f"{api}?classifier=lc_classifier&class=CV/Nova&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
+            items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).json().get("items", [])
         else:
             url = f"{api}?classifier=lc_classifier&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
-
-        items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).json().get("items", [])
+            items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).json().get("items", [])
 
         if not items:
             if "Microlensing" in target_filter:
-                status_box.warning("⚠️ В базе ZTF по классу Microlensing на этой странице объектов больше нет. Попробуй снизить «Минимум ночных замеров» до 3 и нажать «🗑 ОЧИСТИТЬ».")
                 st.session_state.running = False
+                st.session_state.last_notice = "ℹ️ В открытом API обсерватории ALeRCE ZTF сейчас 0 подтверждённых объектов класса Microlensing. Выберите «💥 Взрывные транзиенты» или «🌀 Пульсирующие / периодические системы» в меню слева."
                 st.rerun()
             else:
                 status_box.info("🔄 Конец списка — возвращаюсь на 1-ю страницу через 5 сек...")
