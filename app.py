@@ -42,7 +42,8 @@ for k, v in [
     ("page_num", 1),
     ("seen_oids", set()),
     ("last_super", None),
-    ("emailed_oids", set())
+    ("emailed_oids", set()),
+    ("last_filter", "")
 ]:
     if k not in st.session_state:
         st.session_state[k] = v
@@ -67,7 +68,11 @@ with st.sidebar:
             "Гравитационные линзы / ЧД (Microlensing)"
         ]
     )
-    min_conf = st.slider("Порог уверенности (%)", 25, 95, 35)
+    if target_filter != st.session_state.last_filter:
+        st.session_state.last_filter = target_filter
+        st.session_state.page_num = 1
+
+    min_conf = st.slider("Порог уверенности (%)", 10, 95, 35)
     min_ndet = st.slider("Минимум ночных замеров", 3, 20, 3)
 
     st.divider()
@@ -111,7 +116,7 @@ CLASSES_DESC = {
     "SNIbc": "💥 Сверхновая типа Ib/c (взрыв массивной звезды)",
     "SLSN": "🔥 Сверхъяркая сверхновая (рождение магнетара)",
     "CV/Nova": "⚡ Новая / Катаклизмическая двойная",
-    "Microlensing": "🕳️ Гравитационное микролинзирование (кандидат в ЧД)",
+    "Microlensing": "🕳️ Гравитационное микролинзирование (кандидат в ЧД / линзу)",
     "Periodic": "🌀 Периодическая / пульсирующая система",
     "RRL": "💫 Пульсирующая звезда RR Лиры",
     "CEP": "💫 Цефеида",
@@ -340,25 +345,24 @@ if st.session_state.running:
     api = "https://api.alerce." + "online/ztf/v1/objects/"
     site = "https://alerce." + "online/object/"
     page = st.session_state.page_num
-    status_box.info(f"🔄 Мультиволновый радар сканирует пакет №{page} (Оптика ZTF + Радио ATNF/NVSS + Рентген Swift)...")
+    status_box.info(f"🔄 Мультиволновый радар сканирует пакет №{page}...")
 
     try:
-        class_query = ""
-        sort_part = "&order_by=firstmjd&order_mode=DESC"
-        if "сверхновые" in target_filter:
-            class_query = "&class=SNIa"
+        if "линзы" in target_filter:
+            # Для редкого класса Microlensing используем реальный порог 0.10 и поиск по всей базе без order_by
+            url = f"{api}?classifier=lc_classifier&class=Microlensing&probability=0.10&ndet={min_ndet}&page={page}&page_size=15"
+        elif "сверхновые" in target_filter:
+            url = f"{api}?classifier=lc_classifier&class=SNIa&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
         elif "двойные" in target_filter:
-            class_query = "&class=CV/Nova"
-        elif "линзы" in target_filter:
-            class_query = "&class=Microlensing"
-            sort_part = ""
+            url = f"{api}?classifier=lc_classifier&class=CV/Nova&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
+        else:
+            url = f"{api}?classifier=lc_classifier&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
 
-        url = f"{api}?classifier=lc_classifier{class_query}&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15{sort_part}"
         items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).json().get("items", [])
 
         if not items:
             if "линзы" in target_filter:
-                status_box.success("✅ Все доступные кандидаты в гравитационные линзы/ЧД из базы выгружены!")
+                status_box.success("✅ Все реальные кандидаты в гравитационные линзы/ЧД из базы ZTF выгружены!")
                 st.session_state.running = False
                 st.rerun()
             else:
@@ -375,7 +379,7 @@ if st.session_state.running:
                 st.session_state.seen_oids.add(oid)
 
                 raw_cls = obj.get("class", "")
-                if raw_cls in ("AGN", "QSO", "Blazar", "YSO", "Periodic", "RRL", "CEP", "E"):
+                if "линзы" not in target_filter and raw_cls in ("AGN", "QSO", "Blazar", "YSO", "Periodic", "RRL", "CEP", "E"):
                     continue
 
                 firstmjd = float(obj.get("firstmjd", 0))
@@ -415,7 +419,7 @@ if st.session_state.running:
                 if conf >= 70.0 and is_free and 4 <= ndet <= 45:
                     status_label = "🔥 СУПЕР КАНДИДАТ (Свободен!)"
                     beep_now = True
-                elif conf >= 60.0 or mw_hit:
+                elif conf >= 60.0 or mw_hit or raw_cls == "Microlensing":
                     status_label = "✅ Сильный кандидат"
                 else:
                     status_label = "🟡 Кандидат"
