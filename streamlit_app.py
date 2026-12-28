@@ -35,7 +35,7 @@ GWTC_JSON = "https://gwosc." + "org/eventapi/json/GWTC/"
 ALERCE_API = "https://api.alerce." + "online/ztf/v1/objects/"
 
 HEADERS = {
-    "User-Agent": "SignalHunter/2.2 (Timur Gurov)",
+    "User-Agent": "SignalHunter/2.3 (Timur Gurov)",
     "Accept": "application/json",
 }
 
@@ -90,8 +90,8 @@ class MassInfo:
     m2_msun: Optional[float] = None
     final_msun: Optional[float] = None
     chirp_msun: Optional[float] = None
-    what_is_it: str = "Неизвестный компактный объект"
-    simple_note: str = "Точный вес пока не опубликован"
+    what_is_it: str = "🕳️ Слияние компактных объектов"
+    simple_note: str = "Точный вес уточняется по форме волны"
     radius_km: Optional[float] = None
 
 @dataclass
@@ -185,15 +185,15 @@ def format_far_human(far: Optional[float]) -> str:
     sec_per_event = 1.0 / far
     years = sec_per_event / (365.25 * 86400.0)
     if years >= 1000:
-        return f"1 ложный сигнал за {years:,.0f} лет (очень надёжно!)"
+        return f"1 сбой за {years:,.0f} лет (очень надёжно!)"
     if years >= 1:
-        return f"1 ложный сигнал за {years:.1f} лет (надёжно)"
+        return f"1 сбой за {years:.1f} лет (надёжно)"
     days = sec_per_event / 86400.0
     if days >= 1:
-        return f"1 ложный сигнал за {days:.1f} дней (средне)"
+        return f"1 сбой за {days:.1f} дней (средне)"
     return "частые помехи (слабый сигнал)"
 
-def extract_masses_simple(meta: dict, labels: list[str]) -> MassInfo:
+def extract_masses_simple(meta: dict, labels: list[str], p_astro: dict) -> MassInfo:
     m1 = to_float(deep_find(meta, ("mass_1_source", "mass1_source")))
     m2 = to_float(deep_find(meta, ("mass_2_source", "mass2_source")))
     chirp = to_float(deep_find(meta, ("chirp_mass_source", "chirp_mass")))
@@ -212,15 +212,40 @@ def extract_masses_simple(meta: dict, labels: list[str]) -> MassInfo:
         info.simple_note = f"Первая: {m1:.1f} масс Солнца, вторая: {m2:.1f} масс Солнца"
         return info
 
+    # Проверяем реальные вероятности классификации LIGO (BNS, NSBH, BBH)
+    if isinstance(p_astro, dict) and p_astro:
+        bns = float(p_astro.get("BNS") or 0)
+        nsbh = float(p_astro.get("NSBH") or 0)
+        bbh = float(p_astro.get("BBH") or 0)
+        terr = float(p_astro.get("Terrestrial") or 0)
+        best_val = max(bns, nsbh, bbh, terr)
+        if best_val > 0:
+            if best_val == bns:
+                info.what_is_it = f"💫 Столкновение нейтронных звёзд ({bns*100:.0f}%)"
+                info.simple_note = "Лёгкие сверхплотные объекты (1.2–2.2 массы Солнца каждый)"
+                return info
+            elif best_val == nsbh:
+                info.what_is_it = f"🕳️💫 Чёрная дыра + нейтронная звезда ({nsbh*100:.0f}%)"
+                info.simple_note = "Чёрная дыра разорвала нейтронную звезду"
+                return info
+            elif best_val == bbh:
+                info.what_is_it = f"🕳️ Слияние двух чёрных дыр ({bbh*100:.0f}%)"
+                info.simple_note = "Тяжёлые чёрные дыры звёздной массы"
+                return info
+            elif best_val == terr:
+                info.what_is_it = f"⚠️ Земная помеха / шум ({terr*100:.0f}%)"
+                info.simple_note = "Детекторы считают, что это вибрация на Земле, а не космос"
+                return info
+
     up = [l.upper() for l in labels]
     if any("BNS" in l for l in up):
-        info.what_is_it = "💫 Столкновение двух нейтронных звёзд (по сигналу)"
-        info.simple_note = "Лёгкие сверхплотные объекты (1.2–2.2 массы Солнца каждый)"
+        info.what_is_it = "💫 Столкновение двух нейтронных звёзд"
+        info.simple_note = "Лёгкие сверхплотные объекты (1.2–2.2 массы Солнца)"
     elif any("NSBH" in l for l in up):
-        info.what_is_it = "🕳️💫 Чёрная дыра + нейтронная звезда (по сигналу)"
+        info.what_is_it = "🕳️💫 Чёрная дыра + нейтронная звезда"
         info.simple_note = "Чёрная дыра разорвала нейтронную звезду"
     elif any("BBH" in l for l in up):
-        info.what_is_it = "🕳️ Слияние двух чёрных дыр (по сигналу)"
+        info.what_is_it = "🕳️ Слияние двух чёрных дыр"
         info.simple_note = "Тяжёлые чёрные дыры (точный вес уточняется учёными)"
     elif chirp:
         info.what_is_it = "🕳️ Слияние компактных объектов"
@@ -331,14 +356,19 @@ def get_json(url: Optional[str], timeout: int = 20) -> dict:
 @st.cache_data(ttl=60, show_spinner=False)
 def fetch_gracedb_events(hours: int, limit: int) -> list[dict]:
     try:
-        r = requests.get(GRACEDB_SUPEREVENTS, params={"format": "json", "count": 200}, headers=HEADERS, timeout=25)
+        # Запрашиваем именно боевые суперсобытия S... через query=S (минуя 200 часовых муляжей MS...)
+        r = requests.get(
+            GRACEDB_SUPEREVENTS,
+            params={"format": "json", "count": 50, "query": "S"},
+            headers=HEADERS,
+            timeout=25
+        )
         r.raise_for_status()
         evs = r.json().get("superevents", [])
     except Exception as exc:
         st.error(f"Нет связи с сервером LIGO GraceDB: {exc}")
         return []
 
-    # Отбрасываем учебные часовые тесты MS... — оставляем только реальные космические события S...
     evs = [
         e for e in evs
         if str(e.get("superevent_id") or "").startswith("S")
@@ -568,7 +598,13 @@ def build_candidate(se: dict, simbad_rad: float, gwtc_names: set[str]) -> Candid
 
     far = to_float(se_data.get("far") or ev_data.get("far"))
     snr = to_float(deep_find(ev_data, ("snr", "network_snr")))
-    mass = extract_masses_simple({"se": se_data, "ev": ev_data}, labels)
+
+    # Пробуем вытащить файл классификации p_astro.json для точного типа столкновения
+    p_astro = {}
+    if pref_url:
+        p_astro = get_json(pref_url.rstrip("/") + "/files/p_astro.json", timeout=8)
+
+    mass = extract_masses_simple({"se": se_data, "ev": ev_data}, labels, p_astro)
 
     skymap_url = None
     for d in (ev_data, se_data):
@@ -602,7 +638,7 @@ def build_candidate(se: dict, simbad_rad: float, gwtc_names: set[str]) -> Candid
 
     in_gwtc = any(str(x).upper() in gwtc_names for x in (sid, pref_id) if x)
     up_labels = [l.upper() for l in labels]
-    is_bad = any(x in up_labels for x in ("DQV", "INJ", "NOISE", "RETRACTED"))
+    is_bad = any(x in up_labels for x in ("DQV", "INJ", "NOISE", "RETRACTED")) or "помеха" in mass.what_is_it
 
     score = 0
     if far is not None and far < 1e-8:
@@ -617,8 +653,8 @@ def build_candidate(se: dict, simbad_rad: float, gwtc_names: set[str]) -> Candid
         score += 15
 
     if is_bad:
-        verdict = "🔴 Ложная тревога / тест (отбраковано)"
-        expl = "Детекторы пометили этот сигнал как техническую помеху или сбой."
+        verdict = "🔴 Ложная тревога / помеха (отбраковано)"
+        expl = "Детекторы пометили этот сигнал как техническую помеху на Земле."
     elif not in_gwtc and score >= 65:
         verdict = "🟢 СВЕЖИЙ КАНДИДАТ (Требует проверки!)"
         expl = "Реальный боевой сигнал из космоса, которого ещё нет в итоговом каталоге GWTC."
@@ -713,6 +749,7 @@ for c in candidates:
         "Номер": c.source_id,
         "Когда поймали": dt_str,
         "Что столкнулось": c.mass.what_is_it,
+        "Мощность (SNR)": f"{c.snr:.1f}" if c.snr else "—",
         "Надёжность сигнала": format_far_human(c.far_hz),
         "Расстояние от Земли": dist_str,
         "Вспышек ZTF рядом": len(c.ztf_hits),
@@ -739,6 +776,8 @@ with tab_info:
         st.subheader(f"{cand.source_id} — {cand.mass.what_is_it}")
         st.write(f"**Итог:** {cand.verdict} — {cand.simple_explanation}")
         st.write(f"**Детали веса:** {cand.mass.simple_note}")
+        if cand.snr:
+            st.write(f"**Мощность сигнала (SNR):** {cand.snr:.1f} (чем больше 10 — тем сильнее удар)")
         if cand.mass.radius_km:
             st.write(f"**Размер горизонта событий образовавшейся чёрной дыры:** ~{cand.mass.radius_km} км")
         if cand.skymap.distance_mpc:
@@ -760,7 +799,6 @@ with tab_info:
             st.markdown(f"**🌌 Ближайшие галактики и объекты в этой точке (SIMBAD: {len(cand.simbad_hits)}):**")
             st.dataframe(cand.simbad_hits[:5], use_container_width=True)
 
-    # Пошаговая памятка прямо под кандидатом
     st.divider()
     with st.expander("🧭 Как самому проверить этот сигнал на новизну (пошаговая инструкция)", expanded=True):
         st.markdown(
