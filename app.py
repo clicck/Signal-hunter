@@ -84,7 +84,7 @@ with st.sidebar:
     st.header("⚙️ Фильтры точности")
     min_conf = st.slider("Порог уверенности (%)", 10, 95, 35)
     min_ndet = st.slider("Минимум ночных замеров", 3, 20, 4)
-    hide_old = st.checkbox("Отсекать многолетние звёзды (> 60 замеров)", value=True)
+    max_duration = st.slider("Макс. длительность вспышки (дней)", 15, 250, 120)
 
     st.divider()
     st.subheader("📧 Уведомления на почту")
@@ -156,10 +156,6 @@ CLASSES_DESC = {
 }
 
 def analyze_lens_shape(mags):
-    """
-    Математический классификатор формы кривой блеска (модель Пачиньского).
-    Отличает одиночный симметричный колокол гравитационной линзы/ЧД от обычных переменных звёзд.
-    """
     if len(mags) < 6:
         return "⏳ Мало точек для анализа формы", 0.0
     arr = np.array(mags, dtype=float)
@@ -168,23 +164,19 @@ def analyze_lens_shape(mags):
     base_val = np.median(arr)
     amp = peak_val - base_val
 
-    # Если вспышка слабая (< 0.35 звёздной величины), это шум или мелкая переменность
     if amp < 0.35:
         return "⚠️ Слабая амплитуда (шум / пятнистая звезда)", 15.0
 
-    # Пик не должен быть на самом краю (нужны и подъём, и спад)
     if peak_idx < 2 or peak_idx > len(arr) - 3:
         return "📈 Неполный профиль (только подъём или спад)", 35.0
 
     left = arr[:peak_idx]
     right = arr[peak_idx + 1:]
 
-    # Проверка симметрии левого и правого крыла вспышки
     left_mean = np.mean(left)
     right_mean = np.mean(right)
     sym_diff = abs(left_mean - right_mean) / (amp + 1e-5)
 
-    # Проверка, что нет множественных повторных пиков выше 75% от главного
     secondary_peaks = np.sum(arr > (base_val + 0.75 * amp))
     if secondary_peaks > max(4, len(arr) * 0.25):
         return "🔄 Повторяющиеся вспышки (переменная звезда)", 20.0
@@ -194,38 +186,29 @@ def analyze_lens_shape(mags):
         return f"🕳️ Симметричный колокол линзы ({score}%)", score
     return f"⚠️ Асимметричная вспышка / звезда ({score}%)", score
 
-def check_novelty_catalogs(ra, dec):
-    """
-    Автоматическая проверка по реестру TNS и каталогу переменных звёзд AAVSO VSX (через VizieR B/vsx).
-    Возвращает True, если объект НЕ найден ни в TNS, ни в VSX.
-    """
-    in_vsx = False
-    in_tns = False
+def check_novelty_catalogs(oid, ra, dec):
+    """Честная проверка по каталогу звёзд AAVSO VSX и внутренним кросс-матчам обсерватории ALeRCE."""
     try:
-        # Проверка в каталоге AAVSO VSX (B/vsx/vsx) в радиусе 10 угловых секунд
+        xm = requests.get("https://api.alerce." + f"online/ztf/v1/objects/{oid}/xmatch", timeout=4).json()
+        if isinstance(xm, list) and len(xm) > 0:
+            cat_name = xm[0].get("catid", "каталоге")
+            return False, f"📚 Есть в базе ALeRCE ({cat_name})"
+    except Exception:
+        return False, "⏳ Ошибка проверки баз"
+
+    try:
         vsx_url = "https://cds.unistra." + f"fr/viz-bin/asu-tsv?-source=B/vsx/vsx&-c={ra}+{dec}&-c.rs=10&-out=Name,Type"
         vsx_txt = requests.get(vsx_url, timeout=4).text
         if vsx_txt and "<html" not in vsx_txt.lower():
             lines = [l.strip() for l in vsx_txt.splitlines() if l.strip() and not l.startswith(("#", "-", "_"))]
             if len(lines) > 2:
-                in_vsx = True
+                return False, "📚 Есть в каталоге звёзд VSX"
+        else:
+            return False, "⏳ Таймаут базы VSX"
     except Exception:
-        pass
+        return False, "⏳ Таймаут базы VSX"
 
-    try:
-        # Проверка в API TNS (публичный поиск по координатам через ALeRCE xmatch / TNS)
-        tns_url = "https://www.wis-tns." + f"org/search?ra={ra}&decl={dec}&radius=10&coords_unit=arcsec&format=csv"
-        tns_resp = requests.get(tns_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=5).text
-        if tns_resp and "ID" in tns_resp and len(tns_resp.splitlines()) > 1:
-            in_tns = True
-    except Exception:
-        pass
-
-    if in_vsx:
-        return False, "📚 Уже есть в каталоге звезд VSX"
-    if in_tns:
-        return False, "📚 Уже зарегистрирован в TNS"
-    return True, "✨ Нет в VSX и TNS"
+    return True, "✨ Нет в VSX и ALeRCE (проверь TNS вручную)"
 
 def send_email_alert(to_addr, obj_info):
     if not to_addr or "@" not in to_addr:
@@ -239,8 +222,9 @@ def send_email_alert(to_addr, obj_info):
             f"Требуется проверка на новизну!\n\n"
             f"ID: {obj_info['ID']}\n"
             f"Природа: {obj_info['Что это']}\n"
-            f"Анализ кривой (Нейро-фильтр): {obj_info['Анализ кривой']}\n"
-            f"Каталоги: {obj_info['Базы VSX / TNS']}\n"
+            f"Длительность: {obj_info['Длительность (дн.)']} дн.\n"
+            f"Анализ кривой: {obj_info['Анализ кривой']}\n"
+            f"Каталоги: {obj_info['Базы VSX / ALeRCE']}\n"
             f"Координаты: RA={obj_info['RA']}, DEC={obj_info['DEC']}\n"
             f"Карточка: {obj_info['ALeRCE']}\n"
             f"Реестр TNS: {obj_info['TNS']}\n"
@@ -270,7 +254,7 @@ with tab_radar:
     table_box = st.empty()
     if st.session_state.found_list:
         df = pd.DataFrame(st.session_state.found_list)
-        display_cols = ["Статус", "Что это", "Анализ кривой", "Базы VSX / TNS", "Уверенность", "Кривая блеска", "ID", "RA", "DEC", "Замеров", "ALeRCE", "TNS"]
+        display_cols = ["Статус", "Что это", "Длительность (дн.)", "Анализ кривой", "Базы VSX / ALeRCE", "Уверенность", "Кривая блеска", "ID", "RA", "DEC", "Замеров", "ALeRCE", "TNS"]
         styled = df[display_cols].style.apply(highlight_super, axis=1)
         table_box.dataframe(
             styled,
@@ -293,7 +277,7 @@ with tab_snaps:
         s_obj = next((x for x in st.session_state.found_list if x["ID"] == chosen_snap_id), st.session_state.found_list[0])
 
         st.subheader(f"Анализ кадра: {s_obj['ID']} — {s_obj['Что это']} ({s_obj['Уверенность']})")
-        st.write(f"**Анализ кривой блеска:** {s_obj.get('Анализ кривой', '-')} • **Проверка баз:** {s_obj.get('Базы VSX / TNS', '-')}")
+        st.write(f"**Длительность события:** {s_obj.get('Длительность (дн.)', '-')} дн. • **Анализ кривой:** {s_obj.get('Анализ кривой', '-')} • **Базы:** {s_obj.get('Базы VSX / ALeRCE', '-')}")
         col_pics, col_tns = st.columns([2, 1])
         with col_pics:
             if s_obj.get("candid"):
@@ -421,7 +405,7 @@ if st.session_state.running:
     api = "https://api.alerce." + "online/ztf/v1/objects/"
     site = "https://alerce." + "online/object/"
     page = st.session_state.page_num
-    status_box.info(f"🔄 Радар сканирует пакет №{page} ({target_filter}) • Идёт нейро-анализ кривых и сверка с VSX/TNS...")
+    status_box.info(f"🔄 Радар сканирует пакет №{page} ({target_filter}) • Отсев многолетних звёзд (>{max_duration} дн.) и строгая сверка с VSX/ALeRCE...")
 
     try:
         if "Microlensing" in target_filter:
@@ -455,15 +439,18 @@ if st.session_state.running:
                     continue
                 st.session_state.seen_oids.add(oid)
 
-                ndet = int(obj.get("ndet", 0))
-                if hide_old and ndet > 60:
+                firstmjd = float(obj.get("firstmjd", 0))
+                lastmjd = float(obj.get("lastmjd", 0))
+                duration_days = round(max(0.0, lastmjd - firstmjd), 1)
+
+                if "Пульсирующие" not in target_filter and duration_days > max_duration:
                     continue
 
+                ndet = int(obj.get("ndet", 0))
                 raw_cls = obj.get("class", "")
                 if "Взрывные" in target_filter and raw_cls in ("AGN", "QSO", "Blazar", "YSO", "Periodic", "RRL", "CEP", "E"):
                     continue
 
-                firstmjd = float(obj.get("firstmjd", 0))
                 dets = []
                 try:
                     dets = requests.get(f"{api}{oid}/detections", timeout=5).json()
@@ -486,16 +473,13 @@ if st.session_state.running:
                 conf = round(float(obj.get("probability", 0)) * 100, 1)
                 cls_name = CLASSES_DESC.get(raw_cls, f"Редкий транзиент ({raw_cls})")
 
-                # Нейро-математический анализ формы кривой (отличаем линзу от обычных звёзд)
                 lens_verdict, lens_score = analyze_lens_shape(mags)
+                is_novel, db_status = check_novelty_catalogs(oid, ra, dec)
 
-                # Автоматическая проверка по каталогам VSX и TNS
-                is_novel, db_status = check_novelty_catalogs(ra, dec)
-
-                if is_novel and (conf >= 55.0 or lens_score >= 68.0):
+                if is_novel and conf >= 70.0 and lens_score >= 80.0 and duration_days <= 90.0:
                     status_label = "🟢 ТРЕБУЕТСЯ ПРОВЕРКА НА НОВИЗНУ"
                     beep_now = True
-                elif raw_cls == "Microlensing" and lens_score >= 68.0:
+                elif raw_cls == "Microlensing" and lens_score >= 75.0:
                     status_label = "🕳️ СИЛЬНЫЙ ПРОФИЛЬ ЛИНЗЫ / ЧД"
                 elif raw_cls == "Microlensing":
                     status_label = "⚠️ СЛАБЫЙ ПРОФИЛЬ (Похоже на звезду)"
@@ -505,8 +489,9 @@ if st.session_state.running:
                 row_data = {
                     "Статус": status_label,
                     "Что это": cls_name,
+                    "Длительность (дн.)": duration_days,
                     "Анализ кривой": lens_verdict,
-                    "Базы VSX / TNS": db_status,
+                    "Базы VSX / ALeRCE": db_status,
                     "Уверенность": f"{conf}%",
                     "Кривая блеска": mags,
                     "ID": oid,
