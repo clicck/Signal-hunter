@@ -1,11 +1,12 @@
 import time
+from datetime import datetime, timezone, timedelta
 import smtplib
 from email.mime.text import MIMEText
 import requests
 import streamlit as st
 import pandas as pd
 
-st.set_page_config(page_title="Timur Gurov — Мультиволновый ЦУП ZTF", page_icon="🛰️", layout="wide")
+st.set_page_config(page_title="Timur Gurov — Честный ЦУП ZTF", page_icon="🛰️", layout="wide")
 
 st.markdown("""
 <style>
@@ -33,8 +34,13 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-st.title("🛰️ Мультиволновый Центр Управления ZTF + Радио/Рентген — Timur Gurov")
-st.caption("Оптика ZTF • Радиокаталоги ATNF/NVSS • Рентгеновские обзоры Swift • Кривые блеска • Сонификация • Реестр TNS")
+palomar_now = datetime.now(timezone.utc) - timedelta(hours=8)
+palomar_hour = palomar_now.hour
+is_palomar_night = (palomar_hour >= 18 or palomar_hour < 6)
+obs_status = "🌙 НОЧЬ В США (Идёт живая съёмка неба!)" if is_palomar_night else "☀️ ДЕНЬ В США (Телескоп закрыт, идёт просмотр архива)"
+
+st.title("🛰️ Мультиволновый Центр Управления ZTF — Timur Gurov")
+st.caption(f"Обсерватория Паломар (США): {palomar_now.strftime('%H:%M')} местн. • {obs_status}")
 
 for k, v in [
     ("running", False),
@@ -49,36 +55,24 @@ for k, v in [
         st.session_state[k] = v
 
 m1, m2, m3, m4 = st.columns(4)
-super_count = sum(1 for x in st.session_state.found_list if "СУПЕР" in x.get("Статус", ""))
+super_count = sum(1 for x in st.session_state.found_list if "БЕЗ КАТАЛОГОВ" in x.get("Статус", ""))
 m1.metric("📡 Статус радара", "АКТИВЕН" if st.session_state.running else "ПАУЗА")
 m2.metric("🔎 Проверено сигналов", len(st.session_state.seen_oids))
 m3.metric("📋 В таблице находок", len(st.session_state.found_list))
-m4.metric("🔥 Супер-кандидаты", super_count)
+m4.metric("🟢 Без привязки к базам", super_count)
 
 st.divider()
 
 with st.sidebar:
-    st.header("⚙️ Настройки радара")
-    target_filter = st.selectbox(
-        "Целевой поток:",
-        [
-            "Все свежие взрывные сигналы",
-            "Только сверхновые (SNIa / SNII / SLSN)",
-            "Только новые и двойные системы (CV/Nova)",
-            "Гравитационные линзы / ЧД (Microlensing)"
-        ]
-    )
-    if target_filter != st.session_state.last_filter:
-        st.session_state.last_filter = target_filter
-        st.session_state.page_num = 1
-
+    st.header("⚙️ Фильтры точности")
     min_conf = st.slider("Порог уверенности (%)", 10, 95, 35)
     min_ndet = st.slider("Минимум ночных замеров", 3, 20, 3)
+    hide_old = st.checkbox("Отсекать многолетние звёзды (> 60 замеров)", value=True)
 
     st.divider()
     st.subheader("📧 Уведомления на почту")
     email_to = st.text_input("Ваш Gmail для алертов:", placeholder="name@gmail.com")
-    st.caption("Письма приходят только при поимке 🔥 СУПЕР КАНДИДАТА.")
+    st.caption("Письма приходят при поимке 🟢 БЕЗ КАТАЛОГОВ (>= 70%).")
 
     st.divider()
     if st.button("🔔 Проверить звук браузера", use_container_width=True):
@@ -93,17 +87,35 @@ with st.sidebar:
         )
         st.toast("Звуковой модуль активен!")
 
-b1, b2, b3 = st.columns([2, 1, 1])
-with b1:
-    if st.button("▶️ ЗАПУСТИТЬ НЕПРЕРЫВНЫЙ ПОИСК", type="primary", use_container_width=True):
+# Главная панель управления с быстрым переключателем типа объектов прямо здесь
+ctrl_mode, ctrl_start, ctrl_stop, ctrl_clear = st.columns([2.2, 1.3, 0.9, 0.9])
+
+with ctrl_mode:
+    target_filter = st.selectbox(
+        "Режим поиска:",
+        [
+            "💥 Взрывные транзиенты (Сверхновые / Новые)",
+            "🌀 Пульсирующие / периодические системы (кандидаты в двойные с пульсаром)",
+            "🕳️ Гравитационные линзы / кандидаты в ЧД (Microlensing)",
+            "⚡ Катаклизмические двойные с белым карликом / НЗ (CV/Nova)",
+            "🔥 Только сверхновые типа Ia (SNIa)"
+        ],
+        label_visibility="collapsed"
+    )
+    if target_filter != st.session_state.last_filter:
+        st.session_state.last_filter = target_filter
+        st.session_state.page_num = 1
+
+with ctrl_start:
+    if st.button("▶️ ЗАПУСТИТЬ ПОИСК", type="primary", use_container_width=True):
         st.session_state.running = True
         st.rerun()
-with b2:
-    if st.button("⏹ ОСТАНОВИТЬ", use_container_width=True):
+with ctrl_stop:
+    if st.button("⏹ ПАУЗА", use_container_width=True):
         st.session_state.running = False
         st.rerun()
-with b3:
-    if st.button("🗑 ОЧИСТИТЬ ВСЁ", use_container_width=True):
+with ctrl_clear:
+    if st.button("🗑 ОЧИСТИТЬ", use_container_width=True):
         st.session_state.found_list, st.session_state.seen_oids, st.session_state.page_num, st.session_state.last_super = [], set(), 1, None
         st.rerun()
 
@@ -117,42 +129,50 @@ CLASSES_DESC = {
     "SLSN": "🔥 Сверхъяркая сверхновая (рождение магнетара)",
     "CV/Nova": "⚡ Новая / Катаклизмическая двойная",
     "Microlensing": "🕳️ Гравитационное микролинзирование (кандидат в ЧД / линзу)",
-    "Periodic": "🌀 Периодическая / пульсирующая система",
+    "Periodic": "🌀 Периодическая / пульсирующая система (кандидат в двойную)",
     "RRL": "💫 Пульсирующая звезда RR Лиры",
     "CEP": "💫 Цефеида",
     "E": "🌗 Затменная двойная система"
 }
 
+def parse_vizier_hits(txt):
+    if not txt or "<html" in txt.lower() or "<head" in txt.lower():
+        return []
+    data_lines = []
+    for line in txt.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or s.startswith("-") or s.startswith("_"):
+            continue
+        data_lines.append(s)
+    return data_lines[2:] if len(data_lines) > 2 else []
+
 def check_multiwavelength(ra, dec):
     notes = []
-    has_radio_or_xray = False
+    has_hit = False
     try:
         atnf_url = "https://cds.unistra." + f"fr/viz-bin/asu-tsv?-source=B/psr&-c={ra}+{dec}&-c.rm=1&-out=PSRJ"
-        atnf_txt = requests.get(atnf_url, timeout=4).text
-        atnf_rows = [l for l in atnf_txt.splitlines() if l and not l.startswith(("#", "-"))]
-        if len(atnf_rows) > 2:
-            notes.append(f"📻 Пульсар ATNF ({atnf_rows[2].strip()})")
-            has_radio_or_xray = True
+        atnf_hits = parse_vizier_hits(requests.get(atnf_url, timeout=4).text)
+        if atnf_hits:
+            notes.append(f"📻 Пульсар ATNF ({atnf_hits[0]})")
+            has_hit = True
         else:
             nvss_url = "https://cds.unistra." + f"fr/viz-bin/asu-tsv?-source=VIII/65/nvss&-c={ra}+{dec}&-c.rs=15&-out=NVSS"
-            nvss_txt = requests.get(nvss_url, timeout=4).text
-            nvss_rows = [l for l in nvss_txt.splitlines() if l and not l.startswith(("#", "-"))]
-            if len(nvss_rows) > 2:
-                notes.append("📡 Радиоисточник NVSS")
-                has_radio_or_xray = True
+            nvss_hits = parse_vizier_hits(requests.get(nvss_url, timeout=4).text)
+            if nvss_hits:
+                notes.append(f"📡 Радио NVSS ({nvss_hits[0]})")
+                has_hit = True
 
         swift_url = "https://cds.unistra." + f"fr/viz-bin/asu-tsv?-source=IX/67/2sxps&-c={ra}+{dec}&-c.rs=15&-out=2SXPS"
-        swift_txt = requests.get(swift_url, timeout=4).text
-        swift_rows = [l for l in swift_txt.splitlines() if l and not l.startswith(("#", "-"))]
-        if len(swift_rows) > 2:
-            notes.append("☢️ Рентген Swift")
-            has_radio_or_xray = True
+        swift_hits = parse_vizier_hits(requests.get(swift_url, timeout=4).text)
+        if swift_hits:
+            notes.append(f"☢️ Рентген Swift ({swift_hits[0]})")
+            has_hit = True
     except Exception:
-        return "⏳ Ошибка связи с CDS", False
+        return "⏳ Таймаут CDS", False
 
     if not notes:
         return "🌌 Чисто (нет в ATNF / NVSS / Swift)", False
-    return " | ".join(notes), has_radio_or_xray
+    return " | ".join(notes), has_hit
 
 def send_email_alert(to_addr, obj_info):
     if not to_addr or "@" not in to_addr:
@@ -163,7 +183,7 @@ def send_email_alert(to_addr, obj_info):
         if not sender or not pwd:
             return
         body = (
-            f"Пойман супер-кандидат на открытие!\n\n"
+            f"Найден кандидат без привязки к каталогам!\n\n"
             f"ID: {obj_info['ID']}\n"
             f"Природа: {obj_info['Что это']}\n"
             f"Радио/Рентген: {obj_info['Радио / Рентген']}\n"
@@ -173,7 +193,7 @@ def send_email_alert(to_addr, obj_info):
             f"Реестр TNS: {obj_info['TNS']}\n"
         )
         msg = MIMEText(body, "plain", "utf-8")
-        msg["Subject"] = f"🔥 СУПЕР КАНДИДАТ ZTF: {obj_info['ID']} ({obj_info['Уверенность']})"
+        msg["Subject"] = f"🟢 КАНДИДАТ ZTF БЕЗ БАЗ: {obj_info['ID']} ({obj_info['Уверенность']})"
         msg["From"] = sender
         msg["To"] = to_addr
         with smtplib.SMTP_SSL("smtp.gmail." + "com", 465, timeout=8) as server:
@@ -183,7 +203,7 @@ def send_email_alert(to_addr, obj_info):
         pass
 
 def highlight_super(row):
-    if "СУПЕР КАНДИДАТ" in str(row.get("Статус", "")):
+    if "БЕЗ КАТАЛОГОВ" in str(row.get("Статус", "")):
         return ["background-color: #14532d; color: #ffffff; font-weight: bold"] * len(row)
     return [""] * len(row)
 
@@ -210,7 +230,7 @@ with tab_radar:
             height=420
         )
     else:
-        table_box.info("Нажмите «▶️ ЗАПУСТИТЬ НЕПРЕРЫВНЫЙ ПОИСК» вверху, чтобы начать сканирование.")
+        table_box.info("Выберите режим вверху и нажмите «▶️ ЗАПУСТИТЬ ПОИСК».")
 
 with tab_snaps:
     target_snap_obj = st.session_state.last_super if st.session_state.last_super else (st.session_state.found_list[0] if st.session_state.found_list else None)
@@ -345,15 +365,16 @@ if st.session_state.running:
     api = "https://api.alerce." + "online/ztf/v1/objects/"
     site = "https://alerce." + "online/object/"
     page = st.session_state.page_num
-    status_box.info(f"🔄 Мультиволновый радар сканирует пакет №{page}...")
+    status_box.info(f"🔄 Мультиволновый радар сканирует пакет №{page} ({target_filter})...")
 
     try:
-        if "линзы" in target_filter:
-            # Для редкого класса Microlensing используем реальный порог 0.10 и поиск по всей базе без order_by
-            url = f"{api}?classifier=lc_classifier&class=Microlensing&probability=0.10&ndet={min_ndet}&page={page}&page_size=15"
-        elif "сверхновые" in target_filter:
+        if "Microlensing" in target_filter:
+            url = f"{api}?classifier=lc_classifier&class=Microlensing&probability=0.05&ndet={min_ndet}&page={page}&page_size=15"
+        elif "Пульсирующие" in target_filter:
+            url = f"{api}?classifier=lc_classifier&class=Periodic&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
+        elif "SNIa" in target_filter:
             url = f"{api}?classifier=lc_classifier&class=SNIa&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
-        elif "двойные" in target_filter:
+        elif "CV/Nova" in target_filter:
             url = f"{api}?classifier=lc_classifier&class=CV/Nova&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
         else:
             url = f"{api}?classifier=lc_classifier&probability={min_conf/100.0}&ndet={min_ndet}&page={page}&page_size=15&order_by=firstmjd&order_mode=DESC"
@@ -361,8 +382,8 @@ if st.session_state.running:
         items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).json().get("items", [])
 
         if not items:
-            if "линзы" in target_filter:
-                status_box.success("✅ Все реальные кандидаты в гравитационные линзы/ЧД из базы ZTF выгружены!")
+            if "Microlensing" in target_filter:
+                status_box.warning("⚠️ В базе ZTF по классу Microlensing на этой странице объектов больше нет. Попробуй снизить «Минимум ночных замеров» до 3 и нажать «🗑 ОЧИСТИТЬ».")
                 st.session_state.running = False
                 st.rerun()
             else:
@@ -378,8 +399,12 @@ if st.session_state.running:
                     continue
                 st.session_state.seen_oids.add(oid)
 
+                ndet = int(obj.get("ndet", 0))
+                if hide_old and "Microlensing" not in target_filter and ndet > 60:
+                    continue
+
                 raw_cls = obj.get("class", "")
-                if "линзы" not in target_filter and raw_cls in ("AGN", "QSO", "Blazar", "YSO", "Periodic", "RRL", "CEP", "E"):
+                if "Взрывные" in target_filter and raw_cls in ("AGN", "QSO", "Blazar", "YSO", "Periodic", "RRL", "CEP", "E"):
                     continue
 
                 firstmjd = float(obj.get("firstmjd", 0))
@@ -402,7 +427,6 @@ if st.session_state.running:
 
                 ra = round(float(obj.get("meanra", 0)), 5)
                 dec = round(float(obj.get("meandec", 0)), 5)
-                ndet = int(obj.get("ndet", 0))
                 conf = round(float(obj.get("probability", 0)) * 100, 1)
                 cls_name = CLASSES_DESC.get(raw_cls, f"Редкий транзиент ({raw_cls})")
 
@@ -417,9 +441,11 @@ if st.session_state.running:
                 mw_status, mw_hit = check_multiwavelength(ra, dec)
 
                 if conf >= 70.0 and is_free and 4 <= ndet <= 45:
-                    status_label = "🔥 СУПЕР КАНДИДАТ (Свободен!)"
+                    status_label = "🟢 БЕЗ КАТАЛОГОВ (Проверь в TNS вручную!)"
                     beep_now = True
-                elif conf >= 60.0 or mw_hit or raw_cls == "Microlensing":
+                elif raw_cls == "Microlensing":
+                    status_label = "🕳️ КАНДИДАТ В ЛИНЗУ / ЧД (Архив ZTF)"
+                elif conf >= 60.0 or mw_hit:
                     status_label = "✅ Сильный кандидат"
                 else:
                     status_label = "🟡 Кандидат"
@@ -444,7 +470,7 @@ if st.session_state.running:
                 }
                 st.session_state.found_list.insert(0, row_data)
 
-                if "СУПЕР КАНДИДАТ" in status_label:
+                if "БЕЗ КАТАЛОГОВ" in status_label:
                     st.session_state.last_super = row_data
                     if oid not in st.session_state.emailed_oids:
                         send_email_alert(email_to, row_data)
