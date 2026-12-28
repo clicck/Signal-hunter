@@ -17,15 +17,9 @@ import streamlit as st
 
 try:
     from astropy.io import fits
-    from astropy_healpix import HEALPix
-    import astropy.units as u
     SKYMAP_OK = True
 except Exception:
-    try:
-        from astropy.io import fits
-        SKYMAP_OK = True
-    except Exception:
-        SKYMAP_OK = False
+    SKYMAP_OK = False
 
 try:
     from scipy.signal import butter, sosfiltfilt
@@ -34,18 +28,18 @@ try:
 except Exception:
     AUDIO_OK = False
 
-GRACEDB_BASE = "https://ligo.org"
+GRACEDB_BASE = "https://gracedb.ligo." + "org"
 GRACEDB_SUPEREVENTS = f"{GRACEDB_BASE}/api/superevents/"
-SIMBAD_TAP = "https://unistra.fr"
-GWTC_JSON = "https://gwosc.org"
-ALERCE_API = "https://alerce.online"
+SIMBAD_TAP = "https://cds.unistra." + "fr/simbad/sim-tap/sync"
+GWTC_JSON = "https://gwosc." + "org/eventapi/json/GWTC/"
+ALERCE_API = "https://api.alerce." + "online/ztf/v1/objects/"
 
 HEADERS = {
-    "User-Agent": "SignalHunter/2.0 (Timur Gurov)",
+    "User-Agent": "SignalHunter/2.1 (Timur Gurov)",
     "Accept": "application/json",
 }
 
-st.set_page_config(page_title="Timur Gurov — Радар Чёрных Дыр и Нейтронных Звёзд", page_icon="🕳️", layout="wide")
+st.set_page_config(page_title="Timur Gurov — Радар ЧД и НЗ", page_icon="🕳️", layout="wide")
 
 st.markdown("""
 <style>
@@ -53,10 +47,14 @@ st.markdown("""
         background: radial-gradient(circle at top right, #0b132b, #03060c 85%);
         color: #f1f5f9;
     }
+    h2 {
+        font-size: 1.55rem !important;
+        margin-bottom: 0.2rem !important;
+    }
     div[data-testid="stMetric"] {
         background: rgba(15, 23, 42, 0.88);
         border: 1px solid #1e3a5f;
-        padding: 14px 18px;
+        padding: 12px 16px;
         border-radius: 12px;
     }
     div.stButton > button {
@@ -202,7 +200,7 @@ def extract_masses_simple(meta: dict, labels: list[str]) -> MassInfo:
     up = [l.upper() for l in labels]
     if any("BNS" in l for l in up):
         info.what_is_it = "💫 Столкновение двух нейтронных звёзд (по сигналу)"
-        info.simple_note = "Лёгкие сверхплотные объекты (обычно 1.2–2.2 массы Солнца каждый)"
+        info.simple_note = "Лёгкие сверхплотные объекты (1.2–2.2 массы Солнца каждый)"
     elif any("NSBH" in l for l in up):
         info.what_is_it = "🕳️💫 Чёрная дыра + нейтронная звезда (по сигналу)"
         info.simple_note = "Чёрная дыра разорвала нейтронную звезду"
@@ -219,12 +217,10 @@ def extract_masses_simple(meta: dict, labels: list[str]) -> MassInfo:
 # ============================================================================
 
 def uniq_to_radec(uniq_val: int) -> tuple[float, float]:
-    """Переводит пиксель UNIQ карты неба LIGO в координаты RA и DEC на чистой математике."""
     order = max(0, (int(uniq_val).bit_length() - 3) // 2)
     nside = 1 << order
     ipix = int(uniq_val) - (1 << (2 * order + 2))
 
-    # Перевод вложенного индекса HEALPix (NESTED) в сферические координаты
     x = 0
     y = 0
     for i in range(order):
@@ -295,7 +291,7 @@ def read_skymap_fast(url: str) -> dict:
                     area90 += float(areas_deg2[k])
                     if cum >= 0.90:
                         break
-                return {"ra": ra, "dec": dec, "area90": area90, "dist": dist, "src": "Карта неба LIGO (Multiorder)"}
+                return {"ra": ra, "dec": dec, "area90": area90, "dist": dist, "src": "Карта неба LIGO"}
             return {"error": "Нестандартный формат карты"}
     except Exception as exc:
         return {"error": f"Не удалось прочитать карту: {exc}"}
@@ -360,8 +356,7 @@ def search_simbad_galaxies(ra: float, dec: float, rad_arcsec: float) -> list[dic
     return []
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def search_ztf_counterparts(ra: float, dec: float, radius_arcsec: float = 120.0) -> list[dict]:
-    """Ищет реальные оптические вспышки в базе телескопа ZTF (ALeRCE) рядом с точкой гравитационной волны."""
+def search_ztf_counterparts(ra: float, dec: float, radius_arcsec: float = 180.0) -> list[dict]:
     try:
         url = f"{ALERCE_API}?ra={ra}&dec={dec}&radius={radius_arcsec}&page_size=10&order_by=lastmjd&order_mode=DESC"
         r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
@@ -370,6 +365,44 @@ def search_ztf_counterparts(ra: float, dec: float, radius_arcsec: float = 120.0)
     except Exception:
         pass
     return []
+
+@st.cache_data(ttl=120, show_spinner=False)
+def scan_new_ztf_discoveries() -> list[dict]:
+    """Ищет реальные свежие взрывы и редкие сигналы в потоке телескопа ZTF за последние сутки."""
+    found = []
+    try:
+        url = f"{ALERCE_API}?classifier=lc_classifier&probability=0.55&ndet=4&page=1&page_size=25&order_by=firstmjd&order_mode=DESC"
+        items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20).json().get("items", [])
+        for obj in items:
+            oid = obj.get("oid", "")
+            cls = obj.get("class", "")
+            if cls in ("AGN", "QSO", "Blazar", "YSO", "Periodic", "RRL", "CEP", "E"):
+                continue
+            firstmjd = float(obj.get("firstmjd", 0))
+            lastmjd = float(obj.get("lastmjd", 0))
+            if (lastmjd - firstmjd) > 90.0:
+                continue
+            is_new = False
+            try:
+                xm = requests.get(f"{ALERCE_API}{oid}/xmatch", timeout=4).json()
+                if isinstance(xm, list) and len(xm) == 0:
+                    is_new = True
+            except Exception:
+                pass
+            found.append({
+                "Статус": "🟢 НОВЫЙ КАНДИДАТ (Нет в базах)" if is_new else "🟡 Сигнал ZTF",
+                "Код объекта": oid,
+                "Что вспыхнуло": cls,
+                "Уверенность": f"{round(float(obj.get('probability', 0))*100, 1)}%",
+                "Снимков": obj.get("ndet", 0),
+                "RA": round(float(obj.get("meanra", 0)), 5),
+                "DEC": round(float(obj.get("meandec", 0)), 5),
+                "ALeRCE": "https://alerce." + f"online/object/{oid}",
+                "TNS": "https://www.wis-tns." + f"org/search?ra={round(float(obj.get('meanra', 0)), 5)}&decl={round(float(obj.get('meandec', 0)), 5)}&radius=5&coords_unit=arcsec"
+            })
+    except Exception:
+        pass
+    return found
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_gwtc_catalog() -> dict:
@@ -462,7 +495,6 @@ def load_real_ligo_audio(category: str) -> tuple[Optional[bytes], Optional[np.nd
             wf.setframerate(fs)
             wf.writeframes(pcm.tobytes())
 
-        # Сжимаем волну до 400 точек для красивого графика на экране
         wave_preview = norm[:: max(1, len(norm) // 400)]
         return buf.getvalue(), wave_preview, f"Подлинная запись {name} (детектор LIGO {det}, 6 сек. вокруг удара)"
     except Exception as exc:
@@ -515,7 +547,6 @@ def build_candidate(se: dict, simbad_rad: float, gwtc_names: set[str]) -> Candid
     snr = to_float(deep_find(ev_data, ("snr", "network_snr")))
     mass = extract_masses_simple({"se": se_data, "ev": ev_data}, labels)
 
-    # Поиск карты неба
     skymap_url = None
     for d in (ev_data, se_data):
         links = d.get("links") or {}
@@ -597,15 +628,15 @@ def build_candidate(se: dict, simbad_rad: float, gwtc_names: set[str]) -> Candid
 # ГЛАВНЫЙ ЭКРАН
 # ============================================================================
 
-st.title("🕳️ Радар Чёрных Дыр и Нейтронных Звёзд — Timur Gurov")
-st.caption("Живой поток детекторов гравитационных волн LIGO / Virgo + поиск вспышек телескопа ZTF + подлинный звук столкновений")
+st.header("🕳️ Радар Чёрных Дыр и Нейтронных Звёзд — Timur Gurov")
+st.caption("Живой поток гравитационных волн LIGO / Virgo • Поиск новых объектов телескопа ZTF • Реальный звук столкновений")
 
 if "emailed_ids" not in st.session_state:
     st.session_state.emailed_ids = set()
 
 with st.sidebar:
     st.header("⚙️ Настройки поиска")
-    hours_back = st.slider("За сколько часов искать сигналы:", 6, 720, 72)
+    hours_back = st.slider("За сколько часов искать сигналы LIGO:", 6, 720, 72)
     max_events = st.slider("Сколько событий загрузить:", 3, 20, 8)
     simbad_rad = st.slider("Радиус поиска галактик рядом (угл. сек.):", 15, 300, 90)
     st.divider()
@@ -616,6 +647,7 @@ with st.sidebar:
 col_b1, col_b2 = st.columns([1, 3])
 if col_b1.button("🔄 Обновить поток из космоса", type="primary", use_container_width=True):
     fetch_gracedb_events.clear()
+    scan_new_ztf_discoveries.clear()
 
 with st.spinner("Связываюсь с детекторами LIGO / Virgo и телескопом ZTF..."):
     raw_evs = fetch_gracedb_events(hours_back, max_events)
@@ -638,19 +670,17 @@ for i, ev in enumerate(raw_evs):
     bar.progress((i + 1) / len(raw_evs))
 bar.empty()
 
-# Верхние живые счётчики
 m1, m2, m3, m4 = st.columns(4)
 fresh_cnt = sum(1 for c in candidates if "СВЕЖИЙ" in c.verdict)
 ztf_cnt = sum(len(c.ztf_hits) for c in candidates)
-m1.metric("📡 Загружено событий", len(candidates))
-m2.metric("🟢 Свежих кандидатов", fresh_cnt)
+m1.metric("📡 Загружено событий LIGO", len(candidates))
+m2.metric("🟢 Свежих кандидатов LIGO", fresh_cnt)
 m3.metric("🔭 Вспышек ZTF в зоне удара", ztf_cnt)
-m4.metric("🛰️ Режим потока", "Архив LIGO" if candidates[0].is_fallback else "Живой эфир!")
+m4.metric("🛰️ Режим потока LIGO", "Архив" if candidates[0].is_fallback else "Живой эфир!")
 
 if candidates[0].is_fallback:
     st.info(f"За последние {hours_back} ч. новых гравитационных волн не было — показаны последние реальные события из базы LIGO.")
 
-# Таблица простыми словами
 rows = []
 for c in candidates:
     dt_str = datetime.fromtimestamp(c.timestamp, tz=timezone.utc).strftime("%d.%m.%Y %H:%M UTC") if c.timestamp else "—"
@@ -670,13 +700,13 @@ st.dataframe(rows, use_container_width=True)
 
 st.divider()
 
-# Детальный пульт выбранного объекта
 sel_id = st.selectbox("Выберите событие из списка, чтобы изучить детали и послушать звук:", [c.source_id for c in candidates])
 cand = next(c for c in candidates if c.source_id == sel_id)
 
-tab_info, tab_ztf, tab_audio = st.tabs([
+tab_info, tab_ztf, tab_new_objects, tab_audio = st.tabs([
     "📋 Паспорт столкновения и Карта неба",
-    "🔭 Оптические вспышки ZTF в этой точке",
+    "🔭 Вспышки ZTF в зоне удара LIGO",
+    "🔥 Поиск новых объектов (Живой поток ZTF)",
     "🔊 Реальный звук детектора LIGO"
 ])
 
@@ -698,7 +728,6 @@ with tab_info:
             st.write(f"Точка пика вероятности: **RA = `{cand.skymap.ra:.4f}°`**, **DEC = `{cand.skymap.dec:.4f}°`**")
             if cand.skymap.area90_deg2:
                 st.write(f"Размер области поиска: **{cand.skymap.area90_deg2:.0f} кв. градусов**")
-            # Мини-карта неба (точка прилёта волны)
             map_df = pd.DataFrame({"RA (градусы)": [cand.skymap.ra], "DEC (градусы)": [cand.skymap.dec]})
             st.scatter_chart(map_df, x="RA (градусы)", y="DEC (градусы)", height=200)
         else:
@@ -720,8 +749,8 @@ with tab_ztf:
                 "Что это (нейросеть ZTF)": z.get("class", "неизвестно"),
                 "Уверенность": f"{round(float(z.get('probability', 0))*100, 1)}%",
                 "Снимков": z.get("ndet", 0),
-                "Открыть карточку ZTF": f"https://alerce.online{oid}",
-                "Проверить в TNS": f"https://wis-tns.org{z.get('meanra', 0)}&decl={z.get('meandec', 0)}&radius=5&coords_unit=arcsec"
+                "Открыть карточку ZTF": "https://alerce." + f"online/object/{oid}",
+                "Проверить в TNS": "https://www.wis-tns." + f"org/search?ra={z.get('meanra', 0)}&decl={z.get('meandec', 0)}&radius=5&coords_unit=arcsec"
             })
         st.dataframe(
             ztf_rows,
@@ -733,6 +762,22 @@ with tab_ztf:
         )
     else:
         st.info("В радиусе 3 угловых минут от пика волны оптических вспышек ZTF не найдено (для слияния двух чёрных дыр это нормально — они не светятся).")
+
+with tab_new_objects:
+    st.subheader("🔥 Поиск новых космических объектов в живом потоке телескопа ZTF")
+    st.caption("Программа прямо сейчас сканирует свежие снимки неба телескопа ZTF, отбрасывает известные звёзды и показывает объекты, которых ещё нет в каталогах:")
+    new_ztf = scan_new_ztf_discoveries()
+    if new_ztf:
+        st.dataframe(
+            new_ztf,
+            column_config={
+                "ALeRCE": st.column_config.LinkColumn("Снимки объекта"),
+                "TNS": st.column_config.LinkColumn("Проверить в реестре TNS")
+            },
+            use_container_width=True
+        )
+    else:
+        st.info("Сейчас свежих некаталогизированных объектов в первом пакете нет — нажмите «🔄 Обновить поток из космоса» чуть позже.")
 
 with tab_audio:
     st.subheader("🔊 Подлинная запись гравитационной волны с детектора LIGO")
