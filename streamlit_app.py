@@ -35,7 +35,7 @@ GWTC_JSON = "https://gwosc." + "org/eventapi/json/GWTC/"
 ALERCE_API = "https://api.alerce." + "online/ztf/v1/objects/"
 
 HEADERS = {
-    "User-Agent": "SignalHunter/2.3 (Timur Gurov)",
+    "User-Agent": "SignalHunter/2.4 (Timur Gurov)",
     "Accept": "application/json",
 }
 
@@ -212,7 +212,6 @@ def extract_masses_simple(meta: dict, labels: list[str], p_astro: dict) -> MassI
         info.simple_note = f"Первая: {m1:.1f} масс Солнца, вторая: {m2:.1f} масс Солнца"
         return info
 
-    # Проверяем реальные вероятности классификации LIGO (BNS, NSBH, BBH)
     if isinstance(p_astro, dict) and p_astro:
         bns = float(p_astro.get("BNS") or 0)
         nsbh = float(p_astro.get("NSBH") or 0)
@@ -337,7 +336,7 @@ def read_skymap_fast(url: str) -> dict:
         return {"error": f"Не удалось прочитать карту: {exc}"}
 
 # ============================================================================
-# ПОИСК В РЕАЛЬНЫХ БАЗАХ: GRACEDB (ТОЛЬКО БОЕВЫЕ S...), SIMBAD, ZTF, GWOSC
+# ПОИСК В РЕАЛЬНЫХ БАЗАХ: GRACEDB (ТОЛЬКО БОЕВЫЕ), SIMBAD, ZTF, GWOSC
 # ============================================================================
 
 def get_json(url: Optional[str], timeout: int = 20) -> dict:
@@ -353,27 +352,64 @@ def get_json(url: Optional[str], timeout: int = 20) -> dict:
             pass
     return {}
 
+@st.cache_data(ttl=86400, show_spinner=False)
+def get_gwtc_catalog() -> dict:
+    try:
+        r = requests.get(GWTC_JSON, headers=HEADERS, timeout=25)
+        if r.ok:
+            return r.json().get("events") or {}
+    except Exception:
+        pass
+    return {}
+
 @st.cache_data(ttl=60, show_spinner=False)
 def fetch_gracedb_events(hours: int, limit: int) -> list[dict]:
+    evs = []
+    # 1. Пробуем официальный фильтр боевых событий GraceDB: category: Production
     try:
-        # Запрашиваем именно боевые суперсобытия S... через query=S (минуя 200 часовых муляжей MS...)
         r = requests.get(
             GRACEDB_SUPEREVENTS,
-            params={"format": "json", "count": 50, "query": "S"},
+            params={"format": "json", "count": 50, "query": "category: Production"},
             headers=HEADERS,
-            timeout=25
+            timeout=20
         )
-        r.raise_for_status()
-        evs = r.json().get("superevents", [])
-    except Exception as exc:
-        st.error(f"Нет связи с сервером LIGO GraceDB: {exc}")
-        return []
+        if r.ok:
+            evs = r.json().get("superevents", [])
+    except Exception:
+        pass
+
+    # 2. Если ответ пустой — забираем общий поток без query и отфильтровываем тесты MS...
+    if not evs:
+        try:
+            r = requests.get(GRACEDB_SUPEREVENTS, params={"format": "json", "count": 100}, headers=HEADERS, timeout=20)
+            if r.ok:
+                evs = r.json().get("superevents", [])
+        except Exception:
+            pass
 
     evs = [
         e for e in evs
         if str(e.get("superevent_id") or "").startswith("S")
         and not str(e.get("superevent_id") or "").startswith("MS")
     ]
+
+    # 3. Резервный канал: если на GraceDB сейчас плановый перерыв (одни муляжи MS), берём реальные слияния из GWOSC
+    if not evs:
+        gwtc = get_gwtc_catalog()
+        for k, v in list(gwtc.items())[:limit]:
+            gps = float(v.get("GPS") or 0)
+            # Перевод времени GPS в Unix timestamp (разница 315964800 сек минус 18 високосных секунд)
+            unix_ts = gps + 315964782.0 if gps > 0 else 0.0
+            evs.append({
+                "superevent_id": str(v.get("commonName") or k),
+                "created": unix_ts,
+                "far": (float(v.get("far")) / (365.25 * 86400.0)) if v.get("far") else None,
+                "labels": [v.get("catalog.shortName", "GWTC")],
+                "_ts": unix_ts,
+                "_fb": True,
+                "_gwtc_item": v,
+            })
+        return evs
 
     for e in evs:
         e["_ts"] = parse_ts(e.get("created"))
@@ -456,16 +492,6 @@ def scan_new_ztf_discoveries() -> list[dict]:
     except Exception:
         pass
     return found
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def get_gwtc_catalog() -> dict:
-    try:
-        r = requests.get(GWTC_JSON, headers=HEADERS, timeout=25)
-        if r.ok:
-            return r.json().get("events") or {}
-    except Exception:
-        pass
-    return {}
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def load_real_ligo_audio(category: str) -> tuple[Optional[bytes], Optional[np.ndarray], str]:
@@ -587,8 +613,34 @@ def send_alert_email(to_addr: str, cand: Candidate):
 def build_candidate(se: dict, simbad_rad: float, gwtc_names: set[str]) -> Candidate:
     sid = se.get("superevent_id") or se.get("graceid") or "unknown"
     ts = se.get("_ts") or parse_ts(se.get("created"))
-    grace_url = f"{GRACEDB_BASE}/superevents/{sid}/view/"
 
+    # Если объект пришёл из резервного каталога GWOSC (когда в GraceDB перерыв)
+    if "_gwtc_item" in se:
+        gitem = se["_gwtc_item"]
+        far = to_float(se.get("far"))
+        snr = to_float(gitem.get("network_matched_filter_snr"))
+        labels = list(se.get("labels") or [])
+        mass = extract_masses_simple(gitem, labels, {})
+        dist = to_float(gitem.get("luminosity_distance"))
+        skymap = SkymapInfo(distance_mpc=dist, source="Координаты в расширенном FITS-файле GWOSC")
+        gw_url = "https://gwosc." + f"org/eventapi/html/GWTC/{sid}/"
+        return Candidate(
+            source_id=sid,
+            timestamp=ts,
+            far_hz=far,
+            snr=snr,
+            labels=labels,
+            skymap=skymap,
+            mass=mass,
+            score=85,
+            verdict="🔵 Подтверждено наукой (каталог GWOSC / GWTC)",
+            simple_explanation="Реальное столкновение, зарегистрированное детекторами LIGO / Virgo.",
+            in_gwtc=True,
+            is_fallback=True,
+            grace_url=gw_url,
+        )
+
+    grace_url = f"{GRACEDB_BASE}/superevents/{sid}/view/"
     se_links = se.get("links") or {}
     se_data = get_json(se_links.get("self") or f"{GRACEDB_SUPEREVENTS}{sid}/") or se
     labels = list(se_data.get("labels") or se.get("labels") or [])
@@ -599,7 +651,6 @@ def build_candidate(se: dict, simbad_rad: float, gwtc_names: set[str]) -> Candid
     far = to_float(se_data.get("far") or ev_data.get("far"))
     snr = to_float(deep_find(ev_data, ("snr", "network_snr")))
 
-    # Пробуем вытащить файл классификации p_astro.json для точного типа столкновения
     p_astro = {}
     if pref_url:
         p_astro = get_json(pref_url.rstrip("/") + "/files/p_astro.json", timeout=8)
@@ -735,10 +786,10 @@ ztf_cnt = sum(len(c.ztf_hits) for c in candidates)
 m1.metric("📡 Боевых событий LIGO", len(candidates))
 m2.metric("🟢 Свежих кандидатов LIGO", fresh_cnt)
 m3.metric("🔭 Вспышек ZTF в зоне удара", ztf_cnt)
-m4.metric("🛰️ Режим потока LIGO", "Архив реальных событий" if candidates[0].is_fallback else "Живой эфир!")
+m4.metric("🛰️ Режим потока LIGO", "Архив реальных слияний" if candidates[0].is_fallback else "Живой эфир!")
 
 if candidates[0].is_fallback:
-    st.info(f"За последние {hours_back} ч. новых гравитационных волн в космосе не было (сейчас детекторы на профилактике между циклами) — показаны последние реальные боевые события S... из базы LIGO.")
+    st.info(f"За последние {hours_back} ч. новых боевых волн в GraceDB не было (сейчас детекторы на профилактике) — показаны последние подтверждённые слияния чёрных дыр и нейтронных звёзд из каталога LIGO.")
 
 rows = []
 for c in candidates:
@@ -782,7 +833,7 @@ with tab_info:
             st.write(f"**Размер горизонта событий образовавшейся чёрной дыры:** ~{cand.mass.radius_km} км")
         if cand.skymap.distance_mpc:
             st.write(f"**Дальность:** ~{cand.skymap.distance_mpc:.0f} Мпк (примерно **{cand.skymap.distance_mpc * 3.26:.0f} миллионов световых лет** от Земли)")
-        st.markdown(f"🔗 [Открыть официальную карточку в базе LIGO GraceDB]({cand.grace_url})")
+        st.markdown(f"🔗 [Открыть официальную карточку события]({cand.grace_url})")
 
     with c_right:
         st.markdown("**🗺️ Координаты на небе:**")
@@ -793,7 +844,7 @@ with tab_info:
             map_df = pd.DataFrame({"RA (градусы)": [cand.skymap.ra], "DEC (градусы)": [cand.skymap.dec]})
             st.scatter_chart(map_df, x="RA (градусы)", y="DEC (градусы)", height=180)
         else:
-            st.warning(cand.skymap.source)
+            st.info(cand.skymap.source)
 
         if cand.simbad_hits:
             st.markdown(f"**🌌 Ближайшие галактики и объекты в этой точке (SIMBAD: {len(cand.simbad_hits)}):**")
