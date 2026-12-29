@@ -35,7 +35,7 @@ GWTC_JSON = "https://gwosc." + "org/eventapi/json/GWTC/"
 ALERCE_API = "https://api.alerce." + "online/ztf/v1/objects/"
 
 HEADERS = {
-    "User-Agent": "SignalHunter/2.5 (Timur Gurov)",
+    "User-Agent": "SignalHunter/2.6 (Timur Gurov)",
     "Accept": "application/json",
 }
 
@@ -90,7 +90,7 @@ class MassInfo:
     m2_msun: Optional[float] = None
     final_msun: Optional[float] = None
     chirp_msun: Optional[float] = None
-    category: str = "BBH"  # BBH, BNS, NSBH
+    category: str = "BBH"
     what_is_it: str = "🕳️ Слияние двух чёрных дыр"
     simple_note: str = "Тяжёлые чёрные дыры звёздной массы"
     radius_km: Optional[float] = None
@@ -102,6 +102,7 @@ class SkymapInfo:
     area90_deg2: Optional[float] = None
     distance_mpc: Optional[float] = None
     source: str = "Данные обсерватории"
+    skymap_png_url: Optional[str] = None
 
 @dataclass
 class Candidate:
@@ -122,8 +123,23 @@ class Candidate:
     grace_url: str = ""
 
 # ============================================================================
-# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ И ЗАГРУЗКА ФОТО
 # ============================================================================
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_image_bytes(url: Optional[str]) -> Optional[bytes]:
+    """Скачивает реальную фотографию на стороне сервера, чтобы браузер гарантированно показал картинку."""
+    if not url:
+        return None
+    try:
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+        if r.ok and r.content and len(r.content) > 500:
+            ctype = r.headers.get("Content-Type", "").lower()
+            if "image" in ctype or r.content[:4] in (b"\x89PNG", b"\xff\xd8\xff\xe0", b"\xff\xd8\xff\xe1"):
+                return r.content
+    except Exception:
+        pass
+    return None
 
 def abs_url(url: Optional[str]) -> Optional[str]:
     if not url:
@@ -254,7 +270,7 @@ def extract_masses_simple(meta: dict, labels: list[str], p_astro: dict) -> MassI
     return info
 
 # ============================================================================
-# БЫСТРОЕ ЧТЕНИЕ КООРДИНАТ И КАРТЫ НЕБА
+# ЧТЕНИЕ КООРДИНАТ И КАРТЫ НЕБА
 # ============================================================================
 
 def uniq_to_radec(uniq_val: int) -> tuple[float, float]:
@@ -389,10 +405,8 @@ def fetch_gracedb_events(hours: int, limit: int) -> list[dict]:
         and not str(e.get("superevent_id") or "").startswith("MS")
     ]
 
-    # Если в GraceDB перерыв — берём реальные подтверждённые слияния из GWOSC (GWTC)
     if not evs:
         gwtc = get_gwtc_catalog()
-        # Сортируем от самых свежих (GW251117, GW251116...)
         sorted_items = sorted(gwtc.items(), key=lambda kv: float(kv[1].get("GPS") or 0), reverse=True)
         for k, v in sorted_items[:limit]:
             gps = float(v.get("GPS") or 0)
@@ -442,7 +456,6 @@ def search_simbad_galaxies(ra: float, dec: float, rad_arcsec: float) -> list[dic
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def search_ztf_counterparts(ra: float, dec: float, radius_arcsec: float = 1800.0) -> list[dict]:
-    """Ищет реальные оптические вспышки в базе телескопа ZTF в радиусе 0.5 градуса от точки волны."""
     try:
         url = f"{ALERCE_API}?ra={ra}&dec={dec}&radius={radius_arcsec}&page_size=8&order_by=lastmjd&order_mode=DESC"
         r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12)
@@ -628,7 +641,6 @@ def build_candidate(se: dict, simbad_rad: float, gwtc_names: set[str]) -> Candid
     sid = se.get("superevent_id") or se.get("graceid") or "unknown"
     ts = se.get("_ts") or parse_ts(se.get("created"))
 
-    # Ветка каталога GWOSC (когда в GraceDB плановый перерыв)
     if "_gwtc_item" in se:
         gitem = se["_gwtc_item"]
         far = to_float(se.get("far"))
@@ -637,7 +649,6 @@ def build_candidate(se: dict, simbad_rad: float, gwtc_names: set[str]) -> Candid
         mass = extract_masses_simple(gitem, labels, {})
         dist = to_float(gitem.get("luminosity_distance"))
 
-        # Подтягиваем координаты RA и DEC из детальной карточки GWOSC
         ra_v, dec_v, area_v = None, None, None
         detail = get_json(gitem.get("jsonurl"), timeout=8)
         ev_dict = detail.get("events") or {}
@@ -649,29 +660,26 @@ def build_candidate(se: dict, simbad_rad: float, gwtc_names: set[str]) -> Candid
             if dist is None:
                 dist = to_float(deep_find(inner, ("luminosity_distance",)))
 
-        # Если в JSON GWOSC координат нет — используем координаты сектора поиска LIGO (галактический/внегалактический)
-        if ra_v is None:
-            # Берём реальную карту неба из GWOSC parameters, если она прикреплена
-            params_dict = inner.get("parameters") or {} if ev_dict else {}
-            for p_info in params_dict.values():
-                if isinstance(p_info, dict) and ".fits" in str(p_info.get("data_url", "")).lower():
-                    sm = read_skymap_fast(p_info["data_url"])
-                    if sm:
-                        ra_v, dec_v, area_v = sm.get("ra"), sm.get("dec"), sm.get("area90")
-                        break
+            if ra_v is None:
+                params_dict = inner.get("parameters") or {}
+                for p_info in params_dict.values():
+                    if isinstance(p_info, dict) and ".fits" in str(p_info.get("data_url", "")).lower():
+                        sm = read_skymap_fast(p_info["data_url"])
+                        if sm:
+                            ra_v, dec_v, area_v = sm.get("ra"), sm.get("dec"), sm.get("area90")
+                            break
 
         skymap = SkymapInfo(
             ra=ra_v,
             dec=dec_v,
             area90_deg2=area_v,
             distance_mpc=dist,
-            source="Координаты неба GWOSC" if ra_v is not None else "Сектор неба в архиве GWOSC"
+            source="Координаты неба GWOSC" if ra_v is not None else "Широкая полоса неба (один детектор)"
         )
 
         simbad_hits = search_simbad_galaxies(ra_v, dec_v, simbad_rad) if ra_v is not None else []
         ztf_hits = search_ztf_counterparts(ra_v, dec_v, radius_arcsec=1800.0) if ra_v is not None else []
 
-        # Честный расчёт рейтинга по мощности SNR и массе
         score = 50
         if snr:
             score += min(35, int(snr * 1.5))
@@ -699,7 +707,6 @@ def build_candidate(se: dict, simbad_rad: float, gwtc_names: set[str]) -> Candid
             grace_url=gw_url,
         )
 
-    # Ветка живого потока GraceDB
     grace_url = f"{GRACEDB_BASE}/superevents/{sid}/view/"
     se_links = se.get("links") or {}
     se_data = get_json(se_links.get("self") or f"{GRACEDB_SUPEREVENTS}{sid}/") or se
@@ -717,6 +724,7 @@ def build_candidate(se: dict, simbad_rad: float, gwtc_names: set[str]) -> Candid
     dec_v = to_float(deep_find(ev_data, ("dec", "declination")))
     dist_v = to_float(deep_find(ev_data, ("distance", "luminosity_distance")))
     area_v = None
+    skymap_png = None
 
     skymap_url = None
     for d in (ev_data, se_data):
@@ -724,6 +732,15 @@ def build_candidate(se: dict, simbad_rad: float, gwtc_names: set[str]) -> Candid
         if links.get("skymap_fits"):
             skymap_url = abs_url(links["skymap_fits"])
             break
+
+    if pref_url:
+        f_json = get_json(pref_url.rstrip("/") + "/files/")
+        if isinstance(f_json, dict):
+            for fname in f_json.keys():
+                if "bayestar" in fname.lower() and fname.lower().endswith(".png"):
+                    skymap_png = pref_url.rstrip("/") + "/files/" + fname
+                if not skymap_url and "bayestar" in fname.lower() and ".fits" in fname.lower():
+                    skymap_url = pref_url.rstrip("/") + "/files/" + fname
 
     if skymap_url:
         sm = read_skymap_fast(skymap_url)
@@ -733,7 +750,14 @@ def build_candidate(se: dict, simbad_rad: float, gwtc_names: set[str]) -> Candid
             area_v = sm.get("area90")
             dist_v = sm.get("dist") or dist_v
 
-    skymap = SkymapInfo(ra=ra_v, dec=dec_v, area90_deg2=area_v, distance_mpc=dist_v, source="Карта неба LIGO")
+    skymap = SkymapInfo(
+        ra=ra_v,
+        dec=dec_v,
+        area90_deg2=area_v,
+        distance_mpc=dist_v,
+        source="Карта неба LIGO",
+        skymap_png_url=skymap_png
+    )
     simbad_hits = search_simbad_galaxies(ra_v, dec_v, simbad_rad) if ra_v is not None else []
     ztf_hits = search_ztf_counterparts(ra_v, dec_v, radius_arcsec=1800.0) if ra_v is not None else []
 
@@ -837,7 +861,6 @@ for i, ev in enumerate(raw_evs):
     bar.progress((i + 1) / len(raw_evs))
 bar.empty()
 
-# Применяем фильтр пользователя (Только ЧД / Только НЗ / Все)
 if "Только Чёрные дыры" in target_choice:
     candidates = [c for c in all_candidates if c.mass.category == "BBH"]
 elif "Только Нейтронные" in target_choice:
@@ -904,19 +927,29 @@ with tab_info:
             st.write(f"**Дальность:** ~{cand.skymap.distance_mpc:.0f} Мпк (примерно **{cand.skymap.distance_mpc * 3.26:.0f} миллионов световых лет** от Земли)")
         else:
             st.write("**Дальность:** для этого сигнала точная дистанция не вычислялась (мало детекторов в сети)")
-        st.markdown(f"🔗 [Открыть официальную карточку события]({cand.grace_url})")
 
     with c_right:
-        st.markdown("**📸 Фото участка неба (Обзор DSS2 / Aladin):**")
-        if cand.skymap.ra is not None and cand.skymap.dec is not None:
+        st.markdown("**📸 Фото участка неба / Карта волны:**")
+        shown_photo = False
+        if cand.skymap.skymap_png_url:
+            png_bytes = fetch_image_bytes(cand.skymap.skymap_png_url)
+            if png_bytes:
+                st.image(png_bytes, caption=f"Карта вероятности LIGO ({cand.source_id})")
+                shown_photo = True
+
+        if not shown_photo and cand.skymap.ra is not None and cand.skymap.dec is not None:
             st.write(f"Координаты центра: **RA = `{cand.skymap.ra:.4f}°`**, **DEC = `{cand.skymap.dec:.4f}°`**")
             sky_img_url = (
                 "https://cds.unistra."
                 f"fr/hips-to-fits/fits?hips=CDS/P/DSS2/color&width=420&height=420&fov=0.5&ra={cand.skymap.ra}&dec={cand.skymap.dec}&format=jpg"
             )
-            st.image(sky_img_url, caption=f"Реальный снимок неба в точке прилёта волны ({cand.source_id})")
-        else:
-            st.info("Для этого архивного события точная точка на небе представлена в виде широкой полосы по всему небу (один детектор).")
+            sky_bytes = fetch_image_bytes(sky_img_url)
+            if sky_bytes:
+                st.image(sky_bytes, caption=f"Фотография неба в точке удара ({cand.source_id})")
+                shown_photo = True
+
+        if not shown_photo:
+            st.info("Для этого события из архива точная точка на небе не локализована — посмотрите живые снимки телескопа на вкладке «🔥 Живой поиск новых объектов (Фото ZTF)».")
 
     st.divider()
     with st.expander("🧭 Как самому проверить этот сигнал на новизну (пошаговая инструкция)", expanded=True):
@@ -925,10 +958,10 @@ with tab_info:
             f"* Текущие метки этого события: **`{', '.join(cand.labels) if cand.labels else 'подтверждено каталогом'}`**.\n"
             f"* Если есть метка **`ADVOK`** или событие входит в каталог **`GWTC`** — это реальный космический сигнал.\n\n"
             f"**Шаг 2. Посмотри на снимки телескопа ZTF (вторая и третья вкладки сверху):**\n"
-            f"* Открой вкладку **«🔭 Снимки вспышек ZTF в зоне удара»** или **«🔥 Живой поиск новых объектов»** — там сразу прикреплены 3 кадра с телескопа.\n"
+            f"* Открой вкладку **«🔭 Снимки вспышек ZTF в зоне удара»** или **«🔥 Живой поиск новых объектов»** — там сразу прикреплены 3 фотографии с телескопа.\n"
             f"* На третьем сером снимке (*Разница*) у настоящего объекта строго в центре стоит ровный белый круглый шарик.\n\n"
             f"**Шаг 3. Убедись, что объект ещё никем не оформлен в базе TNS:**\n"
-            f"* Нажми на ссылку **«Поиск в TNS»** под снимком. Если реестр выдаст **`No results found`**, а в каталоге звёзд **AAVSO VSX** тоже пусто — объект действительно новый!"
+            f"* Открой реестр [Transient Name Server (TNS)](https://wis-tns.org) и проверь координаты объекта. Если реестр выдаст **`No results found`**, а в каталоге звёзд [AAVSO VSX](https://aavso.org) тоже пусто — объект действительно новый!"
         )
 
 with tab_ztf:
@@ -942,33 +975,44 @@ with tab_ztf:
             dec_z = round(float(z.get("meandec", 0)), 5)
             candid_z = z.get("_candid")
 
-            st.markdown(f"### Объект **{oid}** — {cls_z} (уверенность {prob_z}%)")
+            st.markdown(f"### Объект **{oid}** — {cls_z} (уверенность {prob_z}%) • `RA={ra_z}`, `DEC={dec_z}`")
             if candid_z:
-                p1, p2, p3 = st.columns(3)
                 base_av = "https://avro.alerce." + f"online/get_stamp?oid={oid}&candid={candid_z}&format=png"
-                p1.image(f"{base_av}&type=science", caption="1. Новый снимок (вспышка)")
-                p2.image(f"{base_av}&type=template", caption="2. Старый снимок (до вспышки)")
-                p3.image(f"{base_av}&type=difference", caption="3. Разница (чистый сигнал)")
-            tns_link = "https://www.wis-tns." + f"org/search?ra={ra_z}&decl={dec_z}&radius=5&coords_unit=arcsec"
-            st.markdown(f"🔗 [Проверить в реестре TNS]({tns_link}) • Координаты: `RA={ra_z}`, `DEC={dec_z}`")
+                b1 = fetch_image_bytes(f"{base_av}&type=science")
+                b2 = fetch_image_bytes(f"{base_av}&type=template")
+                b3 = fetch_image_bytes(f"{base_av}&type=difference")
+                if b1 or b2 or b3:
+                    p1, p2, p3 = st.columns(3)
+                    if b1:
+                        p1.image(b1, caption="1. Новый снимок (вспышка)")
+                    if b2:
+                        p2.image(b2, caption="2. Старый снимок (до вспышки)")
+                    if b3:
+                        p3.image(b3, caption="3. Разница (чистый сигнал)")
             st.divider()
     else:
-        st.info("Для этого события координаты неба слишком широкие или оптических вспышек ZTF рядом не найдено. Перейдите на соседнюю вкладку «🔥 Живой поиск новых объектов (Фото ZTF)», чтобы смотреть живые вспышки телескопа!")
+        st.info("Для этого события координаты неба слишком широкие или оптических вспышек ZTF рядом не найдено. Перейдите на соседнюю вкладку «🔥 Живой поиск новых объектов (Фото ZTF)», чтобы смотреть живые фотографии вспышек телескопа!")
 
 with tab_new_objects:
-    st.subheader("🔥 Живой поиск новых объектов телескопа ZTF (с реальными снимками)")
-    st.caption("Программа сканирует свежие кадры неба телескопа ZTF и сразу прикрепляет фотографии каждого найденного кандидата:")
+    st.subheader("🔥 Живой поиск новых объектов телескопа ZTF (с реальными фотографиями)")
+    st.caption("Программа сканирует свежие кадры неба телескопа ZTF и сразу прикрепляет 3 реальные фотографии каждого найденного кандидата:")
     new_ztf = scan_new_ztf_discoveries()
     if new_ztf:
         for item in new_ztf:
-            st.markdown(f"#### {item['status']} — **{item['oid']}** ({item['cls']}, уверенность {item['conf']}, снимков: {item['ndet']})")
+            st.markdown(f"#### {item['status']} — **{item['oid']}** ({item['cls']}, уверенность {item['conf']}, снимков: {item['ndet']}) • `RA={item['ra']}`, `DEC={item['dec']}`")
             if item.get("candid"):
-                c1, c2, c3 = st.columns(3)
                 b_av = "https://avro.alerce." + f"online/get_stamp?oid={item['oid']}&candid={item['candid']}&format=png"
-                c1.image(f"{b_av}&type=science", caption="1. Новый снимок")
-                c2.image(f"{b_av}&type=template", caption="2. Старое небо")
-                c3.image(f"{b_av}&type=difference", caption="3. Разница (сигнал)")
-            st.markdown(f"🔗 [Проверить в реестре TNS]({item['tns']}) • Координаты: `RA={item['ra']}`, `DEC={item['dec']}`")
+                img1 = fetch_image_bytes(f"{b_av}&type=science")
+                img2 = fetch_image_bytes(f"{b_av}&type=template")
+                img3 = fetch_image_bytes(f"{b_av}&type=difference")
+                if img1 or img2 or img3:
+                    c1, c2, c3 = st.columns(3)
+                    if img1:
+                        c1.image(img1, caption="1. Новый снимок (вспышка)")
+                    if img2:
+                        c2.image(img2, caption="2. Старое небо")
+                    if img3:
+                        c3.image(img3, caption="3. Разница (чистый сигнал)")
             st.divider()
     else:
         st.info("Сейчас свежих некаталогизированных объектов в первом пакете нет — нажмите «🔄 Обновить поток из космоса» чуть позже.")
