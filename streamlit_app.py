@@ -3,15 +3,13 @@ from __future__ import annotations
 import io
 import math
 import re
-import smtplib
+import time
 import wave
 from dataclasses import dataclass, field
-from datetime import datetime, timezone, timedelta
-from email.mime.text import MIMEText
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 import numpy as np
-import pandas as pd
 import requests
 import streamlit as st
 
@@ -30,16 +28,16 @@ except Exception:
 
 GRACEDB_BASE = "https://gracedb.ligo." + "org"
 GRACEDB_SUPEREVENTS = f"{GRACEDB_BASE}/api/superevents/"
-SIMBAD_TAP = "https://cds.unistra." + "fr/simbad/sim-tap/sync"
+VIZIER_BASE = "https://cds.unistra." + "fr/viz-bin/asu-tsv"
 GWTC_JSON = "https://gwosc." + "org/eventapi/json/GWTC/"
 ALERCE_API = "https://api.alerce." + "online/ztf/v1/objects/"
 
 HEADERS = {
-    "User-Agent": "SignalHunter-BOINC/3.0 (Timur Gurov)",
+    "User-Agent": "SignalHunter-BOINC/4.0 (Timur Gurov)",
     "Accept": "application/json",
 }
 
-st.set_page_config(page_title="Timur Gurov — Einstein@Home / LIGO-ZTF Node", page_icon="🕳️", layout="wide")
+st.set_page_config(page_title="Timur Gurov — Узел Einstein@Home / LIGO / Пульсары", page_icon="🕳️", layout="wide")
 
 st.markdown("""
 <style>
@@ -80,14 +78,16 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ============================================================================
-# ИНИЦИАЛИЗАЦИЯ ПАМЯТИ УЗЛА (КАК В BOINC / EINSTEIN@HOME)
+# СОСТОЯНИЕ УЗЛА ВЫЧИСЛЕНИЙ (BOINC / EINSTEIN@HOME)
 # ============================================================================
 
 for k, v in [
+    ("auto_run", False),
     ("batch_offset", 0),
     ("ztf_page", 1),
+    ("pulsar_page", 1),
     ("processed_wu", 0),
-    ("emailed_ids", set()),
+    ("found_rare_total", 0),
 ]:
     if k not in st.session_state:
         st.session_state[k] = v
@@ -101,11 +101,11 @@ class MassInfo:
     total_msun: Optional[float] = None
     m1_msun: Optional[float] = None
     m2_msun: Optional[float] = None
-    final_msun: Optional[float] = None
     chirp_msun: Optional[float] = None
     category: str = "BBH"
+    is_super_rare: bool = False
     what_is_it: str = "🕳️ Слияние двух чёрных дыр"
-    simple_note: str = "Тяжёлые чёрные дыры звёздной массы"
+    simple_note: str = "Рядовое слияние чёрных дыр звёздной массы"
     radius_km: Optional[float] = None
 
 @dataclass
@@ -114,7 +114,6 @@ class SkymapInfo:
     dec: Optional[float] = None
     area90_deg2: Optional[float] = None
     distance_mpc: Optional[float] = None
-    source: str = "Данные обсерватории"
     skymap_png_url: Optional[str] = None
 
 @dataclass
@@ -126,17 +125,16 @@ class Candidate:
     labels: list[str]
     skymap: SkymapInfo
     mass: MassInfo
-    simbad_hits: list[dict] = field(default_factory=list)
     ztf_hits: list[dict] = field(default_factory=list)
+    pulsar_hits: list[str] = field(default_factory=list)
     score: int = 0
-    verdict: str = "🟡 Требует проверки"
+    verdict: str = "🟡 Наблюдение"
     simple_explanation: str = ""
     in_gwtc: bool = False
     is_fallback: bool = False
-    grace_url: str = ""
 
 # ============================================================================
-# СКАЧИВАНИЕ ФОТОГРАФИЙ НА СЕРВЕРЕ (ГАРАНТИРОВАННОЕ ОТОБРАЖЕНИЕ В БРАУЗЕРЕ)
+# УТИЛИТЫ И ЗАГРУЗКА ИЗОБРАЖЕНИЙ
 # ============================================================================
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -152,11 +150,8 @@ def fetch_image_bytes(url: Optional[str]) -> Optional[bytes]:
     return None
 
 def get_sky_photo_bytes(ra: float, dec: float) -> Optional[bytes]:
-    """Пробует скачать цветное фото участка неба по координатам из 2 независимых обсерваторий."""
     urls = [
-        # 1. Официальный обзор неба Legacy Survey (SDSS/DECaLS)
         f"https://legacysurvey.org{ra}&dec={dec}&size=420&layer=ls-dr10&pixscale=0.5",
-        # 2. Резервный обзор неба CDS Aladin DSS2
         "https://cds.unistra." + f"fr/hips-to-fits/fits?hips=CDS/P/DSS2/color&width=420&height=420&fov=0.35&ra={ra}&dec={dec}&format=jpg",
     ]
     for u in urls:
@@ -222,35 +217,40 @@ def deep_find(obj: Any, keys: tuple[str, ...], depth: int = 6) -> Any:
 def format_far_human(far: Optional[float]) -> str:
     if far is None or far <= 0:
         return "высокая (подтверждено)"
-    sec_per_event = 1.0 / far
-    years = sec_per_event / (365.25 * 86400.0)
+    years = (1.0 / far) / (365.25 * 86400.0)
     if years >= 1000:
         return f"1 сбой за {years:,.0f} лет (очень надёжно!)"
     if years >= 1:
         return f"1 сбой за {years:.1f} лет (надёжно)"
-    days = sec_per_event / 86400.0
+    days = (1.0 / far) / 86400.0
     if days >= 1:
-        return f"1 сбой за {days:.1f} дней (средне)"
-    return "слабый сигнал (возможен шум)"
+        return f"1 сбой за {days:.1f} дней"
+    return "слабый сигнал"
 
 def extract_masses_simple(meta: dict, labels: list[str], p_astro: dict) -> MassInfo:
     m1 = to_float(deep_find(meta, ("mass_1_source", "mass1_source")))
     m2 = to_float(deep_find(meta, ("mass_2_source", "mass2_source")))
     chirp = to_float(deep_find(meta, ("chirp_mass_source", "chirp_mass")))
-    final_m = to_float(deep_find(meta, ("final_mass_source", "final_mass")))
-    info = MassInfo(m1_msun=m1, m2_msun=m2, final_msun=final_m, chirp_msun=chirp)
+    info = MassInfo(m1_msun=m1, m2_msun=m2, chirp_msun=chirp)
 
     if m1 and m2:
         info.total_msun = m1 + m2
         info.radius_km = round(2.95 * info.total_msun, 1)
         if m1 < 2.5 and m2 < 2.5:
             info.category = "BNS"
-            info.what_is_it = "💫 Столкновение двух нейтронных звёзд"
+            info.is_super_rare = True
+            info.what_is_it = "💎💫 Сверхредко: Столкновение нейтронных звёзд"
         elif m1 >= 3.0 and m2 < 2.5:
             info.category = "NSBH"
-            info.what_is_it = "🕳️💫 Чёрная дыра поглотила нейтронную звезду"
+            info.is_super_rare = True
+            info.what_is_it = "💎🕳️💫 Сверхредко: Чёрная дыра поглотила нейтронную звезду"
+        elif info.total_msun >= 100.0:
+            info.category = "IMBH"
+            info.is_super_rare = True
+            info.what_is_it = f"💎🕳️ Сверхредко: Слияние гигантов ({info.total_msun:.0f} M☉)"
         else:
             info.category = "BBH"
+            info.is_super_rare = False
             info.what_is_it = "🕳️ Слияние двух чёрных дыр"
         info.simple_note = f"Первая: {m1:.1f} масс Солнца, вторая: {m2:.1f} масс Солнца"
         return info
@@ -259,42 +259,46 @@ def extract_masses_simple(meta: dict, labels: list[str], p_astro: dict) -> MassI
         bns = float(p_astro.get("BNS") or 0)
         nsbh = float(p_astro.get("NSBH") or 0)
         bbh = float(p_astro.get("BBH") or 0)
-        terr = float(p_astro.get("Terrestrial") or 0)
-        best_val = max(bns, nsbh, bbh, terr)
+        best_val = max(bns, nsbh, bbh)
         if best_val > 0:
             if best_val == bns:
                 info.category = "BNS"
-                info.what_is_it = f"💫 Столкновение нейтронных звёзд ({bns*100:.0f}%)"
+                info.is_super_rare = True
+                info.what_is_it = f"💎💫 Сверхредко: Нейтронные звёзды ({bns*100:.0f}%)"
                 info.simple_note = "Лёгкие сверхплотные объекты (1.2–2.2 массы Солнца)"
                 return info
             elif best_val == nsbh:
                 info.category = "NSBH"
-                info.what_is_it = f"🕳️💫 Чёрная дыра + нейтронная звезда ({nsbh*100:.0f}%)"
+                info.is_super_rare = True
+                info.what_is_it = f"💎🕳️💫 Сверхредко: ЧД + нейтронная звезда ({nsbh*100:.0f}%)"
                 info.simple_note = "Чёрная дыра разорвала нейтронную звезду"
                 return info
             elif best_val == bbh:
                 info.category = "BBH"
                 info.what_is_it = f"🕳️ Слияние двух чёрных дыр ({bbh*100:.0f}%)"
-                info.simple_note = "Тяжёлые чёрные дыры звёздной массы"
+                info.simple_note = "Штатное слияние чёрных дыр звёздной массы"
                 return info
 
     up = [l.upper() for l in labels]
     if any("BNS" in l for l in up):
         info.category = "BNS"
-        info.what_is_it = "💫 Столкновение двух нейтронных звёзд"
-        info.simple_note = "Лёгкие сверхплотные объекты (1.2–2.2 массы Солнца)"
+        info.is_super_rare = True
+        info.what_is_it = "💎💫 Сверхредко: Столкновение нейтронных звёзд"
+        info.simple_note = "Лёгкие сверхплотные объекты"
     elif any("NSBH" in l for l in up):
         info.category = "NSBH"
-        info.what_is_it = "🕳️💫 Чёрная дыра + нейтронная звезда"
+        info.is_super_rare = True
+        info.what_is_it = "💎🕳️💫 Сверхредко: ЧД + нейтронная звезда"
         info.simple_note = "Чёрная дыра разорвала нейтронную звезду"
     elif chirp:
-        info.category = "BNS" if chirp < 2.2 else "BBH"
-        info.what_is_it = "💫 Столкновение нейтронных звёзд" if chirp < 2.2 else "🕳️ Слияние двух чёрных дыр"
-        info.simple_note = f"Общий эффективный вес пары: ~{chirp:.1f} масс Солнца"
+        info.category = "BNS" if chirp < 2.2 else ("IMBH" if chirp > 45 else "BBH")
+        info.is_super_rare = (chirp < 2.2 or chirp > 45)
+        info.what_is_it = "💎💫 Сверхредко: Нейтронные звёзды" if chirp < 2.2 else "🕳️ Слияние двух чёрных дыр"
+        info.simple_note = f"Эффективный вес пары: ~{chirp:.1f} масс Солнца"
     return info
 
 # ============================================================================
-# ЧТЕНИЕ КАРТЫ НЕБА FITS (ВЫТАСКИВАЕМ КООРДИНАТЫ И РАССТОЯНИЕ ДО ЗЕМЛИ)
+# ЧТЕНИЕ КАРТЫ НЕБА FITS И ПОИСК ПУЛЬСАРОВ ATNF
 # ============================================================================
 
 def uniq_to_radec(uniq_val: int) -> tuple[float, float]:
@@ -354,18 +358,12 @@ def read_skymap_fast(url: str) -> dict:
             hdr = hdu.header
             cm = {str(n).lower(): n for n in data.names}
 
-            # Извлекаем дистанцию в Мпк из заголовка или колонок FITS
             dist = to_float(hdr.get("DISTMEAN"))
             if dist is None and "distmean" in cm:
                 vals = np.asarray(data[cm["distmean"]], dtype=float)
                 vals = vals[np.isfinite(vals) & (vals > 0)]
                 if len(vals) > 0:
                     dist = float(np.median(vals))
-            if dist is None and "distmu" in cm:
-                mu = np.asarray(data[cm["distmu"]], dtype=float)
-                mu = mu[np.isfinite(mu) & (mu > 0) & (mu < 50000)]
-                if len(mu) > 0:
-                    dist = float(np.median(mu))
 
             if "uniq" in cm and "probdensity" in cm:
                 uniq = np.asarray(data[cm["uniq"]], dtype=np.int64)
@@ -391,8 +389,29 @@ def read_skymap_fast(url: str) -> dict:
         pass
     return {}
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def check_atnf_pulsars(ra: float, dec: float, radius_arcmin: float = 15.0) -> list[str]:
+    """Ищет реальные радиопульсары в мировом каталоге ATNF (VizieR B/psr) в заданном квадрате неба."""
+    try:
+        url = f"{VIZIER_BASE}?-source=B/psr&-c={ra}+{dec}&-c.rm={radius_arcmin}&-out=PSRJ,P0"
+        txt = requests.get(url, timeout=8).text
+        if not txt or "<html" in txt.lower():
+            return []
+        lines = [l.strip() for l in txt.splitlines() if l.strip() and not l.startswith(("#", "-", "_"))]
+        if len(lines) > 2:
+            res = []
+            for row in lines[2:6]:
+                parts = row.split("\t")
+                psr_name = parts[0].strip()
+                period = f" (период {parts[1].strip()} с)" if len(parts) > 1 and parts[1].strip() else ""
+                res.append(f"PSR {psr_name}{period}")
+            return res
+    except Exception:
+        pass
+    return []
+
 # ============================================================================
-# ПОИСК В РЕАЛЬНЫХ БАЗАХ СО СДВИГОМ ПАКЕТОВ (КАК В EINSTEIN@HOME)
+# ЗАГРУЗКА ДАННЫХ ИЗ LIGO, ZTF И КАТАЛОГА ПУЛЬСАРОВ
 # ============================================================================
 
 def get_json(url: Optional[str], timeout: int = 15) -> dict:
@@ -466,7 +485,6 @@ def fetch_gracedb_batch(limit: int, offset: int) -> list[dict]:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def search_ztf_counterparts(ra: float, dec: float, radius_arcsec: float = 3600.0) -> list[dict]:
-    """Ищет реальные оптические вспышки телескопа ZTF в радиусе 1 градуса от пика гравитационной волны."""
     try:
         url = f"{ALERCE_API}?ra={ra}&dec={dec}&radius={radius_arcsec}&page_size=6&order_by=lastmjd&order_mode=DESC"
         r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12)
@@ -490,20 +508,30 @@ def search_ztf_counterparts(ra: float, dec: float, radius_arcsec: float = 3600.0
     return []
 
 @st.cache_data(ttl=120, show_spinner=False)
-def scan_new_ztf_discoveries(page_num: int) -> list[dict]:
+def scan_ztf_by_mode(page_num: int, pulsar_mode: bool) -> list[dict]:
+    """Ищет либо новые взрывы/транзиенты, либо кандидаты в пульсары / компактные периодические системы."""
     found = []
     try:
-        url = f"{ALERCE_API}?classifier=lc_classifier&probability=0.55&ndet=4&page={page_num}&page_size=15&order_by=firstmjd&order_mode=DESC"
+        if pulsar_mode:
+            url = f"{ALERCE_API}?classifier=lc_classifier&class=Periodic&probability=0.5&ndet=8&page={page_num}&page_size=12"
+        else:
+            url = f"{ALERCE_API}?classifier=lc_classifier&probability=0.55&ndet=4&page={page_num}&page_size=15&order_by=firstmjd&order_mode=DESC"
+
         items = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15).json().get("items", [])
         for obj in items:
             oid = obj.get("oid", "")
             cls = obj.get("class", "")
-            if cls in ("AGN", "QSO", "Blazar", "YSO", "Periodic", "RRL", "CEP", "E"):
-                continue
-            firstmjd = float(obj.get("firstmjd", 0))
-            lastmjd = float(obj.get("lastmjd", 0))
-            if (lastmjd - firstmjd) > 90.0:
-                continue
+            ra_v = round(float(obj.get("meanra", 0)), 5)
+            dec_v = round(float(obj.get("meandec", 0)), 5)
+
+            if not pulsar_mode:
+                if cls in ("AGN", "QSO", "Blazar", "YSO", "Periodic", "RRL", "CEP", "E"):
+                    continue
+                firstmjd = float(obj.get("firstmjd", 0))
+                lastmjd = float(obj.get("lastmjd", 0))
+                if (lastmjd - firstmjd) > 90.0:
+                    continue
+
             is_new = False
             candid = None
             try:
@@ -515,10 +543,20 @@ def scan_new_ztf_discoveries(page_num: int) -> list[dict]:
                     candid = dets[-1].get("candid")
             except Exception:
                 pass
-            ra_v = round(float(obj.get("meanra", 0)), 5)
-            dec_v = round(float(obj.get("meandec", 0)), 5)
+
+            psr_list = check_atnf_pulsars(ra_v, dec_v, radius_arcmin=15.0) if pulsar_mode else []
+            if pulsar_mode:
+                if psr_list:
+                    st_txt = f"📻 Рядом пульсар ATNF: {psr_list[0]}"
+                elif is_new:
+                    st_txt = "🟢 ВОЗМОЖНЫЙ НОВЫЙ ПУЛЬСАР / КОМПАКТНЫЙ ОБЪЕКТ (Нет в базах!)"
+                else:
+                    st_txt = "🌀 Периодический источник ZTF"
+            else:
+                st_txt = "🟢 НОВЫЙ КАНДИДАТ (Нет в базах — твоя находка!)" if is_new else "🟡 Свежий сигнал ZTF"
+
             found.append({
-                "status": "🟢 НОВЫЙ КАНДИДАТ (Нет в базах)" if is_new else "🟡 Свежий сигнал ZTF",
+                "status": st_txt,
                 "oid": oid,
                 "cls": cls,
                 "conf": f"{round(float(obj.get('probability', 0))*100, 1)}%",
@@ -526,6 +564,7 @@ def scan_new_ztf_discoveries(page_num: int) -> list[dict]:
                 "ra": ra_v,
                 "dec": dec_v,
                 "candid": candid,
+                "is_new": is_new,
             })
     except Exception:
         pass
@@ -618,7 +657,7 @@ def load_real_ligo_audio(category: str) -> tuple[Optional[bytes], Optional[np.nd
         return None, None, f"Ошибка загрузки записи: {exc}"
 
 # ============================================================================
-# СБОРКА И АНАЛИЗ КАЖДОГО СОБЫТИЯ
+# СБОРКА КАНДИДАТА
 # ============================================================================
 
 def build_candidate(se: dict, gwtc_names: set[str]) -> Candidate:
@@ -656,12 +695,11 @@ def build_candidate(se: dict, gwtc_names: set[str]) -> Candidate:
 
         skymap = SkymapInfo(ra=ra_v, dec=dec_v, area90_deg2=area_v, distance_mpc=dist)
         ztf_hits = search_ztf_counterparts(ra_v, dec_v, radius_arcsec=3600.0) if ra_v is not None else []
+        psr_hits = check_atnf_pulsars(ra_v, dec_v) if ra_v is not None else []
 
-        score = 55
+        score = 55 + (25 if mass.is_super_rare else 0)
         if snr:
-            score += min(35, int(snr * 1.5))
-        if dist and dist < 1200:
-            score += 10
+            score += min(20, int(snr))
 
         return Candidate(
             source_id=sid,
@@ -672,14 +710,14 @@ def build_candidate(se: dict, gwtc_names: set[str]) -> Candidate:
             skymap=skymap,
             mass=mass,
             ztf_hits=ztf_hits,
+            pulsar_hits=psr_hits,
             score=min(100, score),
-            verdict="🔵 Подтверждено наукой (каталог GWOSC / GWTC)",
-            simple_explanation="Реальное столкновение, зарегистрированное детекторами LIGO / Virgo.",
+            verdict="💎 Сверхредкое (Каталог GWTC)" if mass.is_super_rare else "🔵 Подтверждено (Каталог GWTC)",
+            simple_explanation="Реальное столкновение из итогового научного каталога LIGO / Virgo.",
             in_gwtc=True,
             is_fallback=True,
         )
 
-    # Ветка GraceDB
     se_links = se.get("links") or {}
     se_self = se_links.get("self") or f"{GRACEDB_SUPEREVENTS}{sid}/"
     se_data = get_json(se_self) or se
@@ -700,7 +738,6 @@ def build_candidate(se: dict, gwtc_names: set[str]) -> Candidate:
     skymap_png = None
     skymap_url = None
 
-    # Ищем карту неба во всех файлах суперсобытия И предпочитаемого события
     for base_u in (se_self, pref_url):
         if not base_u:
             continue
@@ -721,42 +758,35 @@ def build_candidate(se: dict, gwtc_names: set[str]) -> Candidate:
             area_v = sm.get("area90")
             dist_v = sm.get("dist") if sm.get("dist") is not None else dist_v
 
-    skymap = SkymapInfo(
-        ra=ra_v,
-        dec=dec_v,
-        area90_deg2=area_v,
-        distance_mpc=dist_v,
-        skymap_png_url=skymap_png
-    )
+    skymap = SkymapInfo(ra=ra_v, dec=dec_v, area90_deg2=area_v, distance_mpc=dist_v, skymap_png_url=skymap_png)
     ztf_hits = search_ztf_counterparts(ra_v, dec_v, radius_arcsec=3600.0) if ra_v is not None else []
+    psr_hits = check_atnf_pulsars(ra_v, dec_v) if ra_v is not None else []
 
     in_gwtc = any(str(x).upper() in gwtc_names for x in (sid, pref_id) if x)
     up_labels = [l.upper() for l in labels]
     is_bad = any(x in up_labels for x in ("DQV", "INJ", "NOISE", "RETRACTED"))
 
-    score = 25
+    score = 25 + (25 if mass.is_super_rare else 0)
     if far is not None and far < 1e-8:
-        score += 45
+        score += 35
     elif far is not None and far < 1e-6:
-        score += 25
-    if snr and snr >= 10:
-        score += 15
+        score += 20
     if not in_gwtc:
         score += 15
     if ztf_hits:
         score += 5
 
     if is_bad:
-        verdict = "🔴 Ложная тревога / помеха"
-        expl = "Детекторы пометили этот сигнал как помеху на Земле."
+        verdict = "🔴 Помеха (отбраковано)"
+        expl = "Детекторы пометили этот сигнал как технический шум."
     elif not in_gwtc and score >= 65:
-        verdict = "🟢 СВЕЖИЙ КАНДИДАТ (Требует проверки!)"
-        expl = "Реальный боевой сигнал из космоса, которого ещё нет в каталоге GWTC."
+        verdict = "🟢 СВЕЖИЙ КАНДИДАТ (Проверь вспышки рядом!)"
+        expl = "Волну поймали детекторы LIGO, но если ты найдёшь её световую вспышку в ZTF — это твоё открытие!"
     elif in_gwtc:
-        verdict = "🔵 Подтверждено наукой (каталог GWTC)"
+        verdict = "🔵 Подтверждено (Каталог GWTC)"
         expl = "Реальное столкновение, проверенное учёными."
     else:
-        verdict = "🟡 Требует наблюдения"
+        verdict = "🟡 Наблюдение"
         expl = "Сигнал зафиксирован, требуется дополнительная проверка."
 
     return Candidate(
@@ -768,6 +798,7 @@ def build_candidate(se: dict, gwtc_names: set[str]) -> Candidate:
         skymap=skymap,
         mass=mass,
         ztf_hits=ztf_hits,
+        pulsar_hits=psr_hits,
         score=min(100, score),
         verdict=verdict,
         simple_explanation=expl,
@@ -776,106 +807,107 @@ def build_candidate(se: dict, gwtc_names: set[str]) -> Candidate:
     )
 
 # ============================================================================
-# ГЛАВНЫЙ ЭКРАН (РАСПРЕДЕЛЁННЫЙ УЗЕЛ EINSTEIN@HOME / BOINC)
+# ГЛАВНЫЙ ЭКРАН (УЗЕЛ EINSTEIN@HOME / BOINC)
 # ============================================================================
 
-st.header("🕳️ Узел вычислений LIGO / ZTF (Einstein@Home Mode) — Timur Gurov")
-st.caption("Пакетная обработка реальных сигналов гравитационных волн и оптических снимков телескопа ZTF со сдвигом блоков данных")
+st.header("🕳️ Узел вычислений LIGO / Пульсары / ZTF (Einstein@Home Mode) — Timur Gurov")
+st.caption("Автоматический перебор пакетов данных • Сверхредкие слияния • Поиск пульсаров ATNF • Встроенные снимки неба")
 
 with st.sidebar:
-    st.header("⚙️ Панель задач BOINC / Узла")
+    st.header("⚙️ Настройки узла BOINC")
     target_choice = st.radio(
-        "Фильтр типа объектов:",
+        "Что именно искать:",
         [
-            "🌌 Все (Чёрные дыры + Нейтронные звёзды)",
-            "🕳️ Только Чёрные дыры",
-            "💫 Только Нейтронные звёзды / Килоновые"
+            "💎 Только сверхредкие (Нейтронные звёзды / ЧД+НЗ / Гиганты)",
+            "📻 Поиск Пульсаров (Каталог ATNF + периодические ZTF)",
+            "🕳️ Все слияния (включая обычные ЧД)",
         ]
     )
-    batch_size = st.slider("Размер пакета задач (Workunit):", 4, 15, 6)
+    batch_size = st.slider("Размер пакета (Workunit):", 4, 15, 8)
     st.divider()
-    st.write(f"**Текущий пакет LIGO:** №{(st.session_state.batch_offset // batch_size) + 1}")
-    st.write(f"**Текущий пакет ZTF:** страница №{st.session_state.ztf_page}")
-    st.write(f"**Всего обработано сигналов:** {st.session_state.processed_wu}")
-    if st.button("⏮ Вернуться в начало (Пакет №1)", use_container_width=True):
+    st.write(f"**Пакет LIGO:** №{(st.session_state.batch_offset // batch_size) + 1}")
+    st.write(f"**Пакет ZTF / Пульсары:** стр. №{st.session_state.ztf_page}")
+    st.write(f"**Проверено сигналов:** {st.session_state.processed_wu}")
+    if st.button("⏮ Сбросить узел на 1-й пакет", use_container_width=True):
         st.session_state.batch_offset = 0
         st.session_state.ztf_page = 1
+        st.session_state.auto_run = False
         st.rerun()
 
-col_next, col_info = st.columns([1.4, 2.6])
-if col_next.button("🚀 ЗАГРУЗИТЬ И ПРОСЧИТАТЬ СЛЕДУЮЩИЙ ПАКЕТ (НОВОЕ)", type="primary", use_container_width=True):
+c_auto_start, c_auto_stop, c_step = st.columns([1.2, 0.9, 1.4])
+if c_auto_start.button("▶️ АВТО-ПОИСК (Как в BOINC)", type="primary", use_container_width=True):
+    st.session_state.auto_run = True
+    st.rerun()
+if c_auto_stop.button("⏹ ПАУЗА АВТО", use_container_width=True):
+    st.session_state.auto_run = False
+    st.rerun()
+if c_step.button("⏭ Просчитать 1 пакет вручную", use_container_width=True):
     st.session_state.batch_offset += batch_size
     st.session_state.ztf_page += 1
     st.rerun()
 
-col_info.info("💡 Нажимайте **«🚀 ЗАГРУЗИТЬ И ПРОСЧИТАТЬ СЛЕДУЮЩИЙ ПАКЕТ»**, чтобы узел скачивал новые порции событий из глубины базы LIGO и свежие страницы снимков телескопа ZTF (как в Einstein@Home).")
+is_pulsar_mode = "Пульсаров" in target_choice
+is_super_rare_mode = "сверхредкие" in target_choice
 
-with st.spinner(f"Вычисляю пакет задач LIGO (сдвиг {st.session_state.batch_offset}) и скачиваю снимки неба..."):
+with st.spinner(f"Узел вычисляет пакет №{(st.session_state.batch_offset // batch_size) + 1}..."):
     raw_evs = fetch_gracedb_batch(batch_size, st.session_state.batch_offset)
 
 if not raw_evs:
-    st.warning("Достигнут конец доступного списка — возвращаюсь к пакету №1.")
     st.session_state.batch_offset = 0
     st.rerun()
 
 gwtc_raw = get_gwtc_catalog()
 gwtc_names = {str(k).upper() for k in gwtc_raw.keys()} | {str(v.get("commonName", "")).upper() for v in gwtc_raw.values()}
 
-all_candidates: list[Candidate] = []
-bar = st.progress(0, text="Обработка Workunit: декодирование карт неба FITS и поиск вспышек ZTF...")
-for i, ev in enumerate(raw_evs):
-    c = build_candidate(ev, gwtc_names)
-    all_candidates.append(c)
-    bar.progress((i + 1) / len(raw_evs))
-bar.empty()
+all_candidates = [build_candidate(ev, gwtc_names) for ev in raw_evs]
 st.session_state.processed_wu += len(all_candidates)
 
-if "Только Чёрные дыры" in target_choice:
-    candidates = [c for c in all_candidates if c.mass.category == "BBH"]
-elif "Только Нейтронные" in target_choice:
-    candidates = [c for c in all_candidates if c.mass.category in ("BNS", "NSBH")]
+if is_super_rare_mode:
+    candidates = [c for c in all_candidates if c.mass.is_super_rare]
+elif is_pulsar_mode:
+    candidates = [c for c in all_candidates if c.pulsar_hits or c.mass.category in ("BNS", "NSBH")]
+    if not candidates:
+        candidates = all_candidates
 else:
     candidates = all_candidates
 
-if not candidates:
-    st.warning("В этом пакете задач объектов выбранного типа не оказалось — нажмите **«🚀 ЗАГРУЗИТЬ И ПРОСЧИТАТЬ СЛЕДУЮЩИЙ ПАКЕТ»** или выберите «🌌 Все».")
-    st.stop()
-
 m1, m2, m3, m4 = st.columns(4)
-fresh_cnt = sum(1 for c in candidates if "СВЕЖИЙ" in c.verdict)
-ztf_cnt = sum(len(c.ztf_hits) for c in candidates)
-m1.metric("📦 Пакет задач (Workunit)", f"№{(st.session_state.batch_offset // batch_size) + 1}")
-m2.metric("🟢 Свежих кандидатов", fresh_cnt)
-m3.metric("🔭 Вспышек ZTF в зоне удара", ztf_cnt)
-m4.metric("🧮 Обработано за сессию", st.session_state.processed_wu)
+m1.metric("⚙️ Статус узла", "АВТО-СКАН" if st.session_state.auto_run else "ОЖИДАНИЕ")
+m2.metric("📦 Пакет задач", f"№{(st.session_state.batch_offset // batch_size) + 1}")
+m3.metric("🧮 Обработано всего", st.session_state.processed_wu)
+m4.metric("💎 Найдено в пакете", len(candidates))
 
-rows = []
-for c in candidates:
-    dt_str = datetime.fromtimestamp(c.timestamp, tz=timezone.utc).strftime("%d.%m.%Y %H:%M UTC") if c.timestamp else "—"
-    dist_str = f"{c.skymap.distance_mpc * 3.26:.0f} млн св. лет" if c.skymap.distance_mpc else "вычисляется по FITS"
-    rows.append({
-        "Статус": c.verdict,
-        "Номер": c.source_id,
-        "Когда поймали": dt_str,
-        "Что столкнулось": c.mass.what_is_it,
-        "Мощность (SNR)": f"{c.snr:.1f}" if c.snr else "—",
-        "Надёжность сигнала": format_far_human(c.far_hz),
-        "Расстояние от Земли": dist_str,
-        "Вспышек ZTF рядом": len(c.ztf_hits),
-        "Рейтинг": f"{c.score}/100",
-    })
-
-st.dataframe(rows, use_container_width=True)
+if not candidates and is_super_rare_mode:
+    st.warning(f"В пакете №{(st.session_state.batch_offset // batch_size) + 1} попались только обычные слияния чёрных дыр — сверхредких нейтронных звёзд нет. Нажмите **«▶️ АВТО-ПОИСК»** или **«⏭ Просчитать 1 пакет вручную»**, чтобы искать дальше!")
+else:
+    rows = []
+    for c in candidates:
+        dt_str = datetime.fromtimestamp(c.timestamp, tz=timezone.utc).strftime("%d.%m.%Y %H:%M UTC") if c.timestamp else "—"
+        dist_str = f"{c.skymap.distance_mpc * 3.26:.0f} млн св. лет" if c.skymap.distance_mpc else "вычисляется"
+        psr_str = ", ".join(c.pulsar_hits) if c.pulsar_hits else "—"
+        rows.append({
+            "Статус": c.verdict,
+            "Номер": c.source_id,
+            "Когда поймали": dt_str,
+            "Что произошло": c.mass.what_is_it,
+            "Пульсары рядом (ATNF)": psr_str,
+            "Расстояние от Земли": dist_str,
+            "Вспышек ZTF": len(c.ztf_hits),
+            "Рейтинг": f"{c.score}/100",
+        })
+    st.dataframe(rows, use_container_width=True)
 
 st.divider()
 
-sel_id = st.selectbox("Выберите событие из пакета, чтобы увидеть встроенные фотографии неба и послушать звук:", [c.source_id for c in candidates])
-cand = next(c for c in candidates if c.source_id == sel_id)
+if candidates:
+    sel_id = st.selectbox("Выберите событие из пакета для просмотра прикреплённых фотографий и звука:", [c.source_id for c in candidates])
+    cand = next(c for c in candidates if c.source_id == sel_id)
+else:
+    cand = all_candidates[0]
 
-tab_info, tab_ztf, tab_new_objects, tab_audio = st.tabs([
-    "📋 Паспорт столкновения и Фото неба",
-    "🔭 Фото вспышек ZTF в зоне удара",
-    "🔥 Поток новых объектов ZTF (Снимки)",
+tab_info, tab_ztf, tab_audio = st.tabs([
+    "📋 Паспорт объекта, Пульсары и Фото неба",
+    "🔥 Поиск новых объектов и Пульсаров ZTF (Снимки)",
     "🔊 Реальный звук детектора LIGO"
 ])
 
@@ -883,115 +915,78 @@ with tab_info:
     c_left, c_right = st.columns([1.2, 1])
     with c_left:
         st.subheader(f"{cand.source_id} — {cand.mass.what_is_it}")
-        st.write(f"**Итог:** {cand.verdict} — {cand.simple_explanation}")
-        st.write(f"**Детали веса:** {cand.mass.simple_note}")
-        if cand.snr:
-            st.write(f"**Мощность сигнала (SNR):** {cand.snr:.1f} (чем больше 10 — тем сильнее удар)")
-        if cand.mass.radius_km:
-            st.write(f"**Размер горизонта событий образовавшейся чёрной дыры:** ~{cand.mass.radius_km} км")
+        st.write(f"**Статус:** {cand.verdict}")
+        st.write(f"**Пояснение:** {cand.simple_explanation}")
+        st.write(f"**Вес объектов:** {cand.mass.simple_note}")
+        if cand.pulsar_hits:
+            st.success(f"📻 **В этом секторе неба найдены пульсары (ATNF):** {', '.join(cand.pulsar_hits)}")
         if cand.skymap.distance_mpc:
-            st.write(f"**Расстояние от Земли:** ~{cand.skymap.distance_mpc:.0f} Мпк (примерно **{cand.skymap.distance_mpc * 3.26:.0f} миллионов световых лет**)")
+            st.write(f"**Расстояние от Земли:** ~{cand.skymap.distance_mpc * 3.26:.0f} миллионов световых лет")
         if cand.skymap.ra is not None:
-            st.write(f"**Координаты пика на небе:** RA = `{cand.skymap.ra:.4f}°`, DEC = `{cand.skymap.dec:.4f}°`")
+            st.write(f"**Координаты на небе:** RA = `{cand.skymap.ra:.4f}°`, DEC = `{cand.skymap.dec:.4f}°`")
 
     with c_right:
-        st.markdown("**📸 Встроенная карта волны / Фото участка неба:**")
-        photo_attached = False
-
-        # 1. Пробуем прикрепить официальную карту вероятности LIGO (bayestar.png / bilby.png)
+        st.markdown("**📸 Прикреплённая карта волны / Фото неба:**")
+        attached = False
         if cand.skymap.skymap_png_url:
-            png_bytes = fetch_image_bytes(cand.skymap.skymap_png_url)
-            if png_bytes:
-                st.image(png_bytes, caption=f"Карта вероятности прилёта волны LIGO ({cand.source_id})")
-                photo_attached = True
-
-        # 2. Прикрепляем реальный снимок неба с обзора Legacy Survey / DSS2 по координатам события
+            png_b = fetch_image_bytes(cand.skymap.skymap_png_url)
+            if png_b:
+                st.image(png_b, caption=f"Карта вероятности LIGO ({cand.source_id})")
+                attached = True
         if cand.skymap.ra is not None and cand.skymap.dec is not None:
-            sky_bytes = get_sky_photo_bytes(cand.skymap.ra, cand.skymap.dec)
-            if sky_bytes:
-                st.image(sky_bytes, caption=f"Фото участка неба в точке удара: RA={cand.skymap.ra:.3f}°, DEC={cand.skymap.dec:.3f}°")
-                photo_attached = True
-
-        if not photo_attached:
-            st.info("Для этого события карта неба ещё обрабатывается — откройте вкладку «🔥 Поток новых объектов ZTF (Снимки)», там прикреплены свежие кадры телескопа.")
-
-    st.divider()
-    with st.expander("🧭 Как самому проверить этот сигнал на новизну (пошаговая инструкция)", expanded=True):
-        st.markdown(
-            f"**Шаг 1. Проверь метки надёжности в LIGO:**\n"
-            f"* Метки этого события: **`{', '.join(cand.labels) if cand.labels else 'подтверждено каталогом'}`**.\n"
-            f"* Наличие **`ADVOK`** или **`GWTC`** означает, что это реальный сигнал из космоса.\n\n"
-            f"**Шаг 2. Посмотри на прикреплённые фотографии телескопа ZTF (вкладки №2 и №3 сверху):**\n"
-            f"* На третьем сером снимке (*Разница*) у настоящего нового объекта строго в центре стоит ровный белый круглый шарик без чёрной тени сбоку.\n\n"
-            f"**Шаг 3. Убедись, что объект ещё никем не оформлен:**\n"
-            f"* Проверь координаты в реестре **TNS** (`wis-tns.org`) и каталоге звёзд **AAVSO VSX** (`vsx.aavso.org`). Если в обоих местах пусто — объект действительно новый!"
-        )
+            sky_b = get_sky_photo_bytes(cand.skymap.ra, cand.skymap.dec)
+            if sky_b:
+                st.image(sky_b, caption=f"Фото участка неба: RA={cand.skymap.ra:.3f}°, DEC={cand.skymap.dec:.3f}°")
+                attached = True
+        if not attached:
+            st.info("Для этого архивного события карта в виде широкой полосы — смотри живые снимки телескопа на второй вкладке!")
 
 with tab_ztf:
-    st.subheader("🔭 Фотографии вспышек телескопа ZTF в зоне прилёта волны")
-    if cand.ztf_hits:
-        for z in cand.ztf_hits:
-            oid = z.get("oid", "")
-            cls_z = z.get("class", "неизвестно")
-            prob_z = round(float(z.get("probability", 0)) * 100, 1)
-            ra_z = round(float(z.get("meanra", 0)), 5)
-            dec_z = round(float(z.get("meandec", 0)), 5)
-            candid_z = z.get("_candid")
-
-            st.markdown(f"### Объект **{oid}** — {cls_z} (уверенность {prob_z}%) • `RA={ra_z}`, `DEC={dec_z}`")
-            if candid_z:
-                base_av = "https://avro.alerce." + f"online/get_stamp?oid={oid}&candid={candid_z}&format=png"
-                b1 = fetch_image_bytes(f"{base_av}&type=science")
-                b2 = fetch_image_bytes(f"{base_av}&type=template")
-                b3 = fetch_image_bytes(f"{base_av}&type=difference")
-                if b1 or b2 or b3:
-                    p1, p2, p3 = st.columns(3)
-                    if b1:
-                        p1.image(b1, caption="1. Новый снимок (вспышка)")
-                    if b2:
-                        p2.image(b2, caption="2. Старый снимок (до вспышки)")
-                    if b3:
-                        p3.image(b3, caption="3. Разница (чистый сигнал)")
-            st.divider()
-    else:
-        st.info("В этом квадрате неба вспышек ZTF не найдено. Переключитесь на третью вкладку «🔥 Поток новых объектов ZTF (Снимки)» или загрузите следующий пакет задач.")
-
-with tab_new_objects:
-    st.subheader(f"🔥 Поток новых объектов телескопа ZTF — Пакет №{st.session_state.ztf_page}")
-    st.caption("При каждом нажатии кнопки «🚀 ЗАГРУЗИТЬ И ПРОСЧИТАТЬ СЛЕДУЮЩИЙ ПАКЕТ» программа загружает следующую страницу кадров телескопа ZTF и сразу прикрепляет 3 реальные фотографии каждого кандидата:")
-    new_ztf = scan_new_ztf_discoveries(st.session_state.ztf_page)
-    if new_ztf:
-        for item in new_ztf:
-            st.markdown(f"#### {item['status']} — **{item['oid']}** ({item['cls']}, уверенность {item['conf']}, снимков: {item['ndet']}) • `RA={item['ra']}`, `DEC={item['dec']}`")
+    mode_lbl = "Пульсаров / периодических объектов" if is_pulsar_mode else "новых вспышек"
+    st.subheader(f"🔥 Живой сканер ZTF ({mode_lbl}) — Пакет №{st.session_state.ztf_page}")
+    st.caption("При каждом шаге сканера загружается новая страница снимков телескопа ZTF с прикреплёнными фотографиями:")
+    ztf_items = scan_ztf_by_mode(st.session_state.ztf_page, is_pulsar_mode)
+    if ztf_items:
+        for item in ztf_items:
+            st.markdown(f"#### {item['status']} — **{item['oid']}** ({item['cls']}, {item['conf']}) • `RA={item['ra']}`, `DEC={item['dec']}`")
             if item.get("candid"):
                 b_av = "https://avro.alerce." + f"online/get_stamp?oid={item['oid']}&candid={item['candid']}&format=png"
-                img1 = fetch_image_bytes(f"{b_av}&type=science")
-                img2 = fetch_image_bytes(f"{b_av}&type=template")
-                img3 = fetch_image_bytes(f"{b_av}&type=difference")
-                if img1 or img2 or img3:
-                    c1, c2, c3 = st.columns(3)
-                    if img1:
-                        c1.image(img1, caption="1. Новый снимок (вспышка)")
-                    if img2:
-                        c2.image(img2, caption="2. Старое небо")
-                    if img3:
-                        c3.image(img3, caption="3. Разница (чистый сигнал)")
+                i1 = fetch_image_bytes(f"{b_av}&type=science")
+                i2 = fetch_image_bytes(f"{b_av}&type=template")
+                i3 = fetch_image_bytes(f"{b_av}&type=difference")
+                if i1 or i2 or i3:
+                    col1, col2, col3 = st.columns(3)
+                    if i1:
+                        col1.image(i1, caption="1. Новый снимок")
+                    if i2:
+                        col2.image(i2, caption="2. Старое небо")
+                    if i3:
+                        col3.image(i3, caption="3. Разница (сигнал)")
             st.divider()
     else:
-        st.info("На этой странице новых кандидатов не нашлось — нажмите «🚀 ЗАГРУЗИТЬ И ПРОСЧИТАТЬ СЛЕДУЮЩИЙ ПАКЕТ» для перехода к следующей порции.")
+        st.info("В этом пакете новых кандидатов нет — переходим к следующему.")
 
 with tab_audio:
     st.subheader("🔊 Подлинная запись гравитационной волны с детектора LIGO")
-    st.caption("Нажмите кнопку ниже — программа скачает реальный файл замеров лазерного детектора LIGO из каталога GWOSC, очистит его от шума Земли и покажет график самой волны и плеер.")
-
     if st.button("🎵 Загрузить и послушать реальный удар (LIGO)", type="primary"):
-        with st.spinner("Скачиваю реальную запись колебаний пространства-времени из архива LIGO..."):
+        with st.spinner("Скачиваю реальную запись детектора LIGO из архива GWOSC..."):
             wav_bytes, wave_arr, msg = load_real_ligo_audio(cand.mass.category)
         if wav_bytes:
             st.success(msg)
             st.audio(wav_bytes, format="audio/wav")
             if wave_arr is not None:
-                st.markdown("**📈 График звуковой волны (видно, как разгоняется сигнал перед ударом):**")
                 st.line_chart(wave_arr, height=180)
         else:
             st.warning(msg)
+
+# Автоматический переход к следующему пакету задач (если включён режим BOINC Авто-поиск)
+if st.session_state.auto_run:
+    found_something = (len(candidates) > 0 and is_super_rare_mode) or any(x.get("is_new") for x in ztf_items)
+    if found_something:
+        st.session_state.auto_run = False
+        st.toast("🎉 Узел поймал интересного кандидата! Авто-поиск поставлен на паузу для осмотра.")
+    else:
+        time.sleep(2.5)
+        st.session_state.batch_offset += batch_size
+        st.session_state.ztf_page += 1
+        st.rerun()
